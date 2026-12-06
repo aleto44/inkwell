@@ -1,0 +1,158 @@
+// Talking to the server. The device token is kept in localStorage (pairing gives it once).
+
+export interface Address {
+  name: string;
+  addr: string;
+}
+
+export interface Item {
+  id: number;
+  key: string;
+  thread: string;
+  date: number;
+  from: Address;
+  to: Address[];
+  subject: string;
+  snippet: string;
+  seen: boolean;
+  flagged: boolean;
+  answered: boolean;
+  attachments: number;
+  folder: string;
+  spam: boolean;
+  deleted: boolean;
+  archived: boolean;
+  labels: number[];
+  hit?: { subject: string; body: string };
+}
+
+export interface Full extends Item {
+  cc: Address[];
+  replyTo: string | null;
+  messageId: string | null;
+  refs: string | null;
+  text: string;
+  hasHtml: boolean;
+  files: { index: number; filename: string; mimeType: string; size: number }[];
+  unsubscribe: string | null;
+  imagesAllowed: boolean;
+  remoteImages: number;
+  conversation: Item[];
+}
+
+export interface Label {
+  id: number;
+  name: string;
+  color: string;
+}
+
+export interface Folder {
+  path: string;
+  name: string;
+  special: string | null;
+  server: number;
+  local: number;
+  lastSync: number | null;
+}
+
+export interface Status {
+  sync: {
+    state: 'no-account' | 'connecting' | 'syncing' | 'idle' | 'error';
+    address: string | null;
+    error: string | null;
+    lastRound: number | null;
+    progress: { done: number; total: number; folder: string | null } | null;
+  };
+  name: string;
+  firstDownloadDone: boolean;
+  counts: { inbox: number; spam: number; total: number };
+  folders: Folder[];
+  labels: Label[];
+  spamFilter: { spam: number; ham: number; ready: boolean };
+}
+
+export interface Rule {
+  id: number;
+  action: 'spam' | 'notspam' | 'archive' | 'label';
+  field: 'from' | 'domain' | 'subject' | 'text' | 'to';
+  value: string;
+  labelId: number | null;
+  matches: number;
+}
+
+export type Action = 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'unarchive' | 'delete' | 'restore' | 'spam' | 'notspam' | 'label' | 'unlabel';
+
+const TOKEN = 'inkwell.token';
+export const token = () => localStorage.getItem(TOKEN);
+export const setToken = (t: string | null) => (t ? localStorage.setItem(TOKEN, t) : localStorage.removeItem(TOKEN));
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let onSignedOut: () => void = () => {};
+export const whenSignedOut = (fn: () => void) => (onSignedOut = fn);
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  const t = token();
+  if (t) headers.set('Authorization', `Bearer ${t}`);
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const res = await fetch(path, { ...init, headers });
+  if (res.status === 401 && !path.startsWith('/api/pair')) {
+    setToken(null);
+    onSignedOut();
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, (body as { error?: string }).error ?? `${res.status} ${res.statusText}`);
+  }
+  if (res.status === 204) return undefined as T;
+  const type = res.headers.get('content-type') ?? '';
+  return (type.includes('json') ? await res.json() : await res.text()) as T;
+}
+
+export const post = <T>(path: string, body?: unknown) => api<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+
+export interface Page {
+  items: Item[];
+  cursor: string | null;
+  ms?: number;
+  total?: number;
+  error?: string;
+}
+
+export function listMessages(view: string, q: string, cursor?: string | null): Promise<Page> {
+  const p = new URLSearchParams({ view });
+  if (q) p.set('q', q);
+  if (cursor) p.set('cursor', cursor);
+  return api<Page>(`/api/messages?${p}`);
+}
+
+export const getMessage = (id: number) => api<Full>(`/api/messages/${id}`);
+export const getHtml = (id: number, images: boolean) => api<string>(`/api/messages/${id}/html${images ? '?images=1' : ''}`);
+export const doAction = (ids: number[], action: Action, label?: number) => post<{ changed: number; items: Item[] }>('/api/actions', { ids, action, label });
+export const getStatus = () => api<Status>('/api/status');
+
+/** Downloads an attachment with the token and opens or saves it. */
+export async function openAttachment(id: number, index: number, filename: string, mime: string): Promise<void> {
+  const res = await fetch(`/api/messages/${id}/attachments/${index}${mime.startsWith('image/') || mime === 'application/pdf' ? '?inline=1' : ''}`, {
+    headers: { Authorization: `Bearer ${token()}` },
+  });
+  if (!res.ok) throw new Error('Could not download it.');
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  if (!(mime.startsWith('image/') || mime === 'application/pdf')) a.download = filename;
+  else a.target = '_blank';
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}

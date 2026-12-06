@@ -1,0 +1,521 @@
+// Keeps the local copy in step with the provider, over one IMAP connection.
+//
+// Each round: send queued read/star marks, then for every folder download the messages we don't
+// have (newest first, at most BATCH_LIMIT per folder per round so new mail never waits long behind
+// a big first download), drop the ones the provider no longer has, and refresh read/star marks.
+// Between rounds it waits on the inbox with IDLE, so new mail arrives within seconds.
+//
+// Deleting in Inkwell never deletes at the provider (see mailbox.ts). If a message disappears from
+// the provider (deleted in another app, or its spam folder emptied), the copy here goes too:
+// the provider is the record, this is a copy of it.
+
+import { ImapFlow, type ListResponse } from 'imapflow';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import type { DB } from './db.ts';
+import { getMeta, setMeta, tx } from './db.ts';
+import { parseMessage, readSource, storeMessage } from './ingest.ts';
+import { applyFilingRules, rebuildSeed, ruleVerdict, score, tokens, SPAM_THRESHOLD } from './spam.ts';
+import { SPAM_SQL } from './mailbox.ts';
+
+export interface Account {
+  address: string;
+  name: string;
+  imapHost: string;
+  smtpHost: string;
+  password: string;
+}
+
+export function readAccount(path: string): Account | null {
+  if (!existsSync(path)) return null;
+  const env: Record<string, string> = {};
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    const i = line.indexOf('=');
+    if (i > 0) env[line.slice(0, i).trim()] = line.slice(i + 1).replace(/\r$/, '');
+  }
+  if (!env.INKWELL_ADDRESS || !env.INKWELL_PASSWORD || !env.INKWELL_IMAP_HOST) return null;
+  return {
+    address: env.INKWELL_ADDRESS.toLowerCase(),
+    name: env.INKWELL_NAME ?? '',
+    imapHost: env.INKWELL_IMAP_HOST,
+    smtpHost: env.INKWELL_SMTP_HOST ?? env.INKWELL_IMAP_HOST.replace(/^imap\./, 'smtp.'),
+    password: env.INKWELL_PASSWORD,
+  };
+}
+
+export interface FolderStatus {
+  path: string;
+  name: string;
+  special: string | null;
+  server: number;
+  local: number;
+}
+
+export interface SyncStatus {
+  state: 'no-account' | 'connecting' | 'syncing' | 'idle' | 'error';
+  address: string | null;
+  error: string | null;
+  lastRound: number | null;
+  /** While downloading: how many of how many. */
+  progress: { done: number; total: number; folder: string | null } | null;
+}
+
+const BATCH_LIMIT = 400;
+const FETCH_CHUNK = 25;
+const FULL_ROUND_MS = 10 * 60_000;
+const IDLE_MS = 4 * 60_000;
+const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
+
+export interface SyncerOptions {
+  accountFile: string;
+  /** Called with ids of messages that just arrived in the inbox (after the first download). */
+  onNewMail?: (ids: number[]) => void;
+  log?: (msg: string) => void;
+  /** Where to write the sync state for monitoring (server-watch reads it). */
+  statusFile?: string;
+  /** For tests: connect somewhere other than port 993 with TLS. */
+  connect?: { port?: number; secure?: boolean; tlsRejectUnauthorized?: boolean };
+}
+
+export class Syncer {
+  status: SyncStatus = { state: 'no-account', address: null, error: null, lastRound: null, progress: null };
+  private db: DB;
+  private opts: SyncerOptions;
+  private client: ImapFlow | null = null;
+  private wakeUp: (() => void) | null = null;
+  private stopped = false;
+  private accountStamp = '';
+  private lastFull = 0;
+  /** The inbox as the last round left it, to notice mail that came in since. */
+  private inboxSeen = '';
+  private log: (msg: string) => void;
+
+  constructor(db: DB, opts: SyncerOptions) {
+    this.db = db;
+    this.opts = opts;
+    this.log = opts.log ?? ((m) => console.log(`[sync] ${m}`));
+  }
+
+  account(): Account | null {
+    return readAccount(this.opts.accountFile);
+  }
+
+  private stamp(): string {
+    try {
+      const s = statSync(this.opts.accountFile);
+      return `${s.mtimeMs}:${s.size}`;
+    } catch {
+      return '';
+    }
+  }
+
+  /** {state, error, lastRound, errorSince} for monitoring; written atomically. */
+  private errorSince: number | null = null;
+  private writeStatus(): void {
+    if (!this.opts.statusFile) return;
+    if (this.status.state === 'error') this.errorSince ??= Date.now();
+    else this.errorSince = null;
+    const body = JSON.stringify({ state: this.status.state, error: this.status.error, lastRound: this.status.lastRound, errorSince: this.errorSince, at: Date.now() });
+    try {
+      writeFileSync(this.opts.statusFile + '.tmp', body);
+      renameSync(this.opts.statusFile + '.tmp', this.opts.statusFile);
+    } catch {
+      /* monitoring only */
+    }
+  }
+
+  /** Ends the wait between rounds (new marks to send, "sync now", a sent message). */
+  wake(): void {
+    this.wakeUp?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.wake();
+    this.client?.close();
+  }
+
+  async run(): Promise<void> {
+    let backoff = 15_000;
+    while (!this.stopped) {
+      const acct = this.account();
+      this.accountStamp = this.stamp();
+      if (!acct) {
+        this.status = { ...this.status, state: 'no-account', address: null, error: null };
+        this.writeStatus();
+        await this.sleep(5_000);
+        continue;
+      }
+      this.status = { ...this.status, state: 'connecting', address: acct.address };
+      try {
+        await this.session(acct);
+        backoff = 15_000;
+      } catch (e) {
+        const msg = (e as Error & { responseText?: string; authenticationFailed?: boolean }).authenticationFailed
+          ? 'The provider refused the password. Run inkwell-mail-login again with a new app password.'
+          : ((e as { responseText?: string }).responseText ?? (e as Error).message);
+        this.log(`error: ${msg}`);
+        this.status = { ...this.status, state: 'error', error: msg, progress: null };
+        setMeta(this.db, 'last_error', JSON.stringify({ at: Date.now(), message: msg }));
+        this.writeStatus();
+        await this.sleep(backoff);
+        backoff = Math.min(backoff * 2, 5 * 60_000);
+      } finally {
+        this.client?.close();
+        this.client = null;
+      }
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const t = setTimeout(done, ms);
+      function done() {
+        clearTimeout(t);
+        resolve();
+      }
+      this.wakeUp = done;
+    });
+  }
+
+  private async session(acct: Account): Promise<void> {
+    const c = this.opts.connect ?? {};
+    const client = new ImapFlow({
+      host: acct.imapHost,
+      port: c.port ?? 993,
+      secure: c.secure ?? true,
+      tls: c.tlsRejectUnauthorized === false ? { rejectUnauthorized: false } : undefined,
+      auth: { user: acct.address, pass: acct.password },
+      logger: false,
+      maxIdleTime: 5 * 60_000,
+      autoIdleDelay: 1000,
+    });
+    this.client = client;
+    client.on('error', (e: Error) => this.log(`connection: ${e.message}`));
+    await client.connect();
+    this.log(`connected to ${acct.imapHost} as ${acct.address}`);
+    this.status = { ...this.status, state: 'syncing', error: null };
+
+    while (!this.stopped && client.usable) {
+      if (this.stamp() !== this.accountStamp) {
+        this.log('account changed; reconnecting');
+        return;
+      }
+      const full = Date.now() - this.lastFull > FULL_ROUND_MS;
+      this.status = { ...this.status, state: 'syncing' };
+      await this.pushPending(client);
+      const more = await this.round(client, acct, full);
+      if (full) this.lastFull = Date.now();
+      this.status = { ...this.status, state: 'idle', lastRound: Date.now(), progress: null, error: null };
+      setMeta(this.db, 'last_round', String(Date.now()));
+      this.writeStatus();
+      if (more) continue;
+      await this.maintainFilter();
+      await this.idle(client);
+    }
+  }
+
+  /**
+   * Waits on the inbox until something changes there, we're woken, or IDLE_MS passes. The inbox
+   * stays selected with no lock held, so imapflow starts IDLE by itself (it won't while a lock is
+   * held) and reports new mail as `exists`.
+   */
+  private async idle(client: ImapFlow): Promise<void> {
+    const lock = await client.getMailboxLock('INBOX');
+    const mb = client.mailbox;
+    lock.release();
+    // Mail that arrived while the round was busy with other folders.
+    if (mb && `${mb.uidNext}:${mb.exists}` !== this.inboxSeen) return;
+    const onChange = () => this.wake();
+    client.on('exists', onChange);
+    client.on('flags', onChange);
+    client.on('expunge', onChange);
+    client.on('close', onChange);
+    try {
+      await this.sleep(IDLE_MS);
+    } finally {
+      client.off('exists', onChange);
+      client.off('flags', onChange);
+      client.off('expunge', onChange);
+      client.off('close', onChange);
+    }
+  }
+
+  private async folders(client: ImapFlow): Promise<ListResponse[]> {
+    const list = (await client.list()).filter((f) => !f.flags.has('\\Noselect') && !f.flags.has('\\NonExistent'));
+    const special = (f: ListResponse) => (f.path.toUpperCase() === 'INBOX' ? '\\Inbox' : (f.specialUse ?? null));
+    tx(this.db, () => {
+      this.db.exec('UPDATE folders SET seen_on_server = 0');
+      for (const f of list) {
+        this.db
+          .prepare(
+            `INSERT INTO folders (path, name, special, seen_on_server) VALUES (?, ?, ?, 1)
+             ON CONFLICT (path) DO UPDATE SET name = excluded.name, special = excluded.special, seen_on_server = 1`,
+          )
+          .run(f.path, f.path.toUpperCase() === 'INBOX' ? 'Inbox' : f.name, special(f));
+      }
+      // A folder that's gone at the provider: its messages go too.
+      const gone = this.db.prepare('SELECT path FROM folders WHERE seen_on_server = 0').all() as { path: string }[];
+      for (const g of gone) {
+        this.removeWhere('folder = ?', [g.path]);
+        this.db.prepare('DELETE FROM folders WHERE path = ?').run(g.path);
+      }
+    });
+    return list.sort((a, b) => ORDER.indexOf(special(a)) - ORDER.indexOf(special(b)) || a.path.localeCompare(b.path));
+  }
+
+  private removeWhere(where: string, params: (string | number)[]): number {
+    const ids = this.db.prepare(`SELECT id FROM messages WHERE ${where}`).all(...params) as { id: number }[];
+    for (const { id } of ids) {
+      this.db.prepare('DELETE FROM search WHERE rowid = ?').run(id);
+      this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+    }
+    return ids.length;
+  }
+
+  /** One pass over every folder. True when there's more to download. */
+  private async round(client: ImapFlow, acct: Account, full: boolean): Promise<boolean> {
+    const folders = await this.folders(client);
+    let more = false;
+    let totalMissing = 0;
+    let totalDone = 0;
+    const missingBy = new Map<string, number>();
+    for (const f of folders) {
+      const r = await this.syncFolder(client, acct, f.path, full || f.path.toUpperCase() === 'INBOX', (done, missing) => {
+        missingBy.set(f.path, missing);
+        totalMissing = [...missingBy.values()].reduce((a, b) => a + b, 0);
+        this.status.progress = { done: totalDone + done, total: totalDone + totalMissing, folder: f.path };
+      });
+      totalDone += r.added;
+      missingBy.set(f.path, r.remaining);
+      if (r.remaining > 0) more = true;
+    }
+    if (!more && getMeta(this.db, 'first_download_done') !== '1') {
+      setMeta(this.db, 'first_download_done', '1');
+      this.log('first download finished');
+    }
+    return more;
+  }
+
+  private async syncFolder(
+    client: ImapFlow,
+    acct: Account,
+    path: string,
+    refreshFlags: boolean,
+    progress: (done: number, missing: number) => void,
+  ): Promise<{ added: number; remaining: number }> {
+    const lock = await client.getMailboxLock(path, { readOnly: false });
+    try {
+      const mb = client.mailbox;
+      if (!mb) return { added: 0, remaining: 0 };
+      const uidvalidity = Number(mb.uidValidity);
+      const stored = this.db.prepare('SELECT uidvalidity, special FROM folders WHERE path = ?').get(path) as
+        | { uidvalidity: number | null; special: string | null }
+        | undefined;
+      if (stored?.uidvalidity != null && stored.uidvalidity !== uidvalidity) {
+        // The provider renumbered the folder: its old copies can't be matched any more.
+        this.log(`${path}: UIDVALIDITY changed; downloading it again`);
+        tx(this.db, () => this.removeWhere('folder = ? AND uidvalidity != ?', [path, uidvalidity]));
+      }
+      const isInbox = stored?.special === '\\Inbox';
+      if (isInbox) this.inboxSeen = `${mb.uidNext}:${mb.exists}`;
+      const serverUids = mb.exists ? ((await client.search({ all: true }, { uid: true })) || []) : [];
+      const local = new Set(
+        (this.db.prepare('SELECT uid FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
+      );
+      const server = new Set(serverUids);
+      const gone = [...local].filter((u) => !server.has(u));
+      if (gone.length) {
+        tx(this.db, () => {
+          for (const uid of gone) this.removeWhere('folder = ? AND uidvalidity = ? AND uid = ?', [path, uidvalidity, uid]);
+        });
+        this.log(`${path}: ${gone.length} removed at the provider`);
+      }
+      const missing = serverUids.filter((u) => !local.has(u)).sort((a, b) => b - a);
+      const take = missing.slice(0, BATCH_LIMIT);
+      let added = 0;
+      const newInbox: number[] = [];
+      const firstDone = getMeta(this.db, 'first_download_done') === '1' || getMeta(this.db, `done:${path}`) === '1';
+      for (let i = 0; i < take.length; i += FETCH_CHUNK) {
+        const chunk = take.slice(i, i + FETCH_CHUNK);
+        const fetched: { uid: number; raw: Buffer; flags: Set<string>; emailId?: string; size: number; date?: number }[] = [];
+        for await (const msg of client.fetch(chunk.join(','), { uid: true, flags: true, emailId: true, internalDate: true, size: true, source: true }, { uid: true })) {
+          if (!msg.source) continue;
+          fetched.push({
+            uid: msg.uid,
+            raw: msg.source,
+            flags: msg.flags ?? new Set(),
+            emailId: msg.emailId,
+            size: msg.size ?? msg.source.length,
+            date: msg.internalDate ? new Date(msg.internalDate).getTime() : undefined,
+          });
+        }
+        const chunkIds: number[] = [];
+        for (const m of fetched) {
+          let parsed;
+          try {
+            parsed = await parseMessage(m.raw, m.date);
+          } catch (e) {
+            this.log(`${path} uid ${m.uid}: can't read it (${(e as Error).message}); storing it bare`);
+            parsed = await parseMessage(Buffer.from(`Subject: (unreadable message)\r\n\r\n`), m.date);
+          }
+          const id = tx(this.db, () => {
+            const id = storeMessage(this.db, m.raw, parsed, {
+              folder: path,
+              uidvalidity,
+              uid: m.uid,
+              emailId: m.emailId,
+              seen: m.flags.has('\\Seen'),
+              flagged: m.flags.has('\\Flagged'),
+              answered: m.flags.has('\\Answered'),
+              size: m.size,
+            }, { self: acct.address, contacts: stored?.special !== '\\Junk' });
+            if (id != null) ruleVerdict(this.db, id);
+            return id;
+          });
+          if (id == null) continue;
+          added++;
+          chunkIds.push(id);
+          if (isInbox) {
+            const s = score(this.db, tokens(parsed));
+            if (s != null) this.db.prepare('UPDATE messages SET auto_spam = ? WHERE id = ?').run(s, id);
+            newInbox.push(id);
+          }
+        }
+        applyFilingRules(this.db, chunkIds);
+        progress(added, missing.length - added);
+      }
+      if (refreshFlags && local.size) await this.refreshFlags(client, path, uidvalidity);
+      const localCount = (this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE folder = ?').get(path) as { n: number }).n;
+      this.db
+        .prepare('UPDATE folders SET uidvalidity = ?, last_sync = ?, server_count = ?, local_count = ? WHERE path = ?')
+        .run(uidvalidity, Date.now(), serverUids.length, localCount, path);
+      if (missing.length <= take.length) setMeta(this.db, `done:${path}`, '1');
+      if (isInbox && firstDone && newInbox.length) this.notify(newInbox);
+      return { added, remaining: missing.length - take.length };
+    } finally {
+      lock.release();
+    }
+  }
+
+  private notify(ids: number[]): void {
+    const recent = this.db
+      .prepare(
+        `SELECT m.id FROM messages m LEFT JOIN folders f ON f.path = m.folder LEFT JOIN st.msg_state s ON s.key = m.key
+         WHERE m.id IN (${ids.join(',')}) AND m.seen = 0 AND m.date > ? AND ${SPAM_SQL} = 0 AND s.archived_at IS NULL`,
+      )
+      .all(Date.now() - 2 * 86_400_000) as { id: number }[];
+    if (recent.length) this.opts.onNewMail?.(recent.map((r) => r.id));
+  }
+
+  /** Read/star marks changed elsewhere (another app, the provider's website). */
+  private async refreshFlags(client: ImapFlow, path: string, uidvalidity: number): Promise<void> {
+    const pending = new Set(
+      (this.db.prepare('SELECT uid FROM pending WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
+    );
+    const current = new Map<number, number>();
+    for (const r of this.db.prepare('SELECT uid, seen | (flagged << 1) | (answered << 2) AS f FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as {
+      uid: number;
+      f: number;
+    }[])
+      current.set(r.uid, r.f);
+    const changes: [number, number][] = [];
+    for await (const msg of client.fetch('1:*', { uid: true, flags: true }, { uid: true })) {
+      if (pending.has(msg.uid)) continue;
+      const fl = msg.flags ?? new Set<string>();
+      const f = (fl.has('\\Seen') ? 1 : 0) | (fl.has('\\Flagged') ? 2 : 0) | (fl.has('\\Answered') ? 4 : 0);
+      const had = current.get(msg.uid);
+      if (had !== undefined && had !== f) changes.push([msg.uid, f]);
+    }
+    if (!changes.length) return;
+    tx(this.db, () => {
+      const up = this.db.prepare('UPDATE messages SET seen = ?, flagged = ?, answered = ? WHERE folder = ? AND uidvalidity = ? AND uid = ?');
+      for (const [uid, f] of changes) up.run(f & 1, (f >> 1) & 1, (f >> 2) & 1, path, uidvalidity, uid);
+    });
+  }
+
+  /** Sends queued read/star marks. */
+  private async pushPending(client: ImapFlow): Promise<void> {
+    const rows = this.db.prepare('SELECT * FROM pending ORDER BY folder, id').all() as {
+      id: number;
+      folder: string;
+      uidvalidity: number;
+      uid: number;
+      flag: string;
+      value: number;
+      tries: number;
+    }[];
+    if (!rows.length) return;
+    const byFolder = new Map<string, typeof rows>();
+    for (const r of rows) byFolder.set(r.folder, [...(byFolder.get(r.folder) ?? []), r]);
+    for (const [folder, items] of byFolder) {
+      let lock;
+      try {
+        lock = await client.getMailboxLock(folder);
+      } catch {
+        this.db.prepare('DELETE FROM pending WHERE folder = ?').run(folder);
+        continue;
+      }
+      try {
+        const uv = client.mailbox ? Number(client.mailbox.uidValidity) : -1;
+        for (const r of items) {
+          if (r.uidvalidity !== uv) {
+            this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
+            continue;
+          }
+          try {
+            if (r.value) await client.messageFlagsAdd(String(r.uid), [r.flag], { uid: true });
+            else await client.messageFlagsRemove(String(r.uid), [r.flag], { uid: true });
+            this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
+          } catch (e) {
+            this.log(`couldn't set ${r.flag} on ${folder}/${r.uid}: ${(e as Error).message}`);
+            if (r.tries >= 10) this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
+            else this.db.prepare('UPDATE pending SET tries = tries + 1 WHERE id = ?').run(r.id);
+          }
+        }
+      } finally {
+        lock.release();
+      }
+    }
+  }
+
+  /**
+   * Once a week (and after the first download), relearns the spam filter's starting knowledge
+   * from the provider's spam folder and read inbox mail, then scores recent inbox mail again.
+   */
+  private async maintainFilter(): Promise<void> {
+    if (getMeta(this.db, 'first_download_done') !== '1') return;
+    const last = Number(getMeta(this.db, 'seed_at') ?? 0);
+    if (Date.now() - last < 7 * 86_400_000) return;
+    this.log('teaching the spam filter from the spam folder and the inbox');
+    const pick = (sql: string) => this.db.prepare(sql).all() as { id: number }[];
+    const spam = pick(`SELECT m.id FROM messages m JOIN folders f ON f.path = m.folder LEFT JOIN st.msg_state s ON s.key = m.key
+      WHERE f.special = '\\Junk' AND COALESCE(s.spam, 1) = 1 ORDER BY m.date DESC LIMIT 1500`);
+    const ham = pick(`SELECT m.id FROM messages m JOIN folders f ON f.path = m.folder LEFT JOIN st.msg_state s ON s.key = m.key
+      WHERE f.special = '\\Inbox' AND m.seen = 1 AND COALESCE(s.spam, 0) = 0 AND m.rule_spam IS NOT 1 ORDER BY m.date DESC LIMIT 3000`);
+    const samples: { toks: string[]; spam: boolean }[] = [];
+    for (const [list, isSpam] of [[spam, true], [ham, false]] as const) {
+      for (const { id } of list) {
+        const raw = readSource(this.db, id);
+        if (!raw) continue;
+        try {
+          samples.push({ toks: tokens(await parseMessage(raw)), spam: isSpam });
+        } catch {
+          /* skip unreadable */
+        }
+      }
+    }
+    rebuildSeed(this.db, samples);
+    setMeta(this.db, 'seed_at', String(Date.now()));
+    // Score the last 90 days of inbox mail with what it now knows.
+    const recent = pick(`SELECT m.id FROM messages m JOIN folders f ON f.path = m.folder WHERE f.special = '\\Inbox' AND m.date > ${Date.now() - 90 * 86_400_000}`);
+    let flagged = 0;
+    for (const { id } of recent) {
+      const raw = readSource(this.db, id);
+      if (!raw) continue;
+      const s = score(this.db, tokens(await parseMessage(raw)));
+      this.db.prepare('UPDATE messages SET auto_spam = ? WHERE id = ?').run(s, id);
+      if (s != null && s >= SPAM_THRESHOLD) flagged++;
+    }
+    this.log(`spam filter: learned from ${spam.length} spam and ${ham.length} inbox messages; ${flagged} recent inbox messages look like spam`);
+  }
+}

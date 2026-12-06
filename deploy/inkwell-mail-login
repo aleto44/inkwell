@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Sets (or replaces) the mail account Inkwell syncs: the address and an app password, asked for
+# without echoing, so the password never passes through a chat or a command line.
+# Installed as /usr/local/bin/inkwell-mail-login by deploy/auto-deploy.sh. Run it over ssh:
+#
+#   ssh -t you@server inkwell-mail-login
+#
+# Yahoo: Account info > Account security > Generate app password ("Other app", name it Inkwell).
+# Other providers work the same way; the IMAP and SMTP hosts can be changed when asked.
+#
+# Writes $INKWELL_HOME/secrets/account.env (mode 600, owner of the service folder); the server
+# re-reads it within a few seconds, no restart needed. The previous file is kept as account.env.previous.
+set -euo pipefail
+HOME_DIR=${INKWELL_HOME:-/srv/services/inkwell}
+FILE=$HOME_DIR/secrets/account.env
+OWNER=$(stat -c %U "$HOME_DIR")
+
+read -rp "Email address: " ADDRESS
+[[ $ADDRESS == *@* ]] || { echo "That isn't an email address."; exit 1; }
+domain=${ADDRESS#*@}
+case $domain in
+  yahoo.*|ymail.com|rocketmail.com) IMAP=imap.mail.yahoo.com; SMTP=smtp.mail.yahoo.com ;;
+  gmail.com|googlemail.com) IMAP=imap.gmail.com; SMTP=smtp.gmail.com ;;
+  outlook.*|hotmail.*|live.*) IMAP=outlook.office365.com; SMTP=smtp.office365.com ;;
+  icloud.com|me.com|mac.com) IMAP=imap.mail.me.com; SMTP=smtp.mail.me.com ;;
+  *) IMAP=imap.$domain; SMTP=smtp.$domain ;;
+esac
+read -rp "IMAP server [$IMAP]: " x; IMAP=${x:-$IMAP}
+read -rp "SMTP server [$SMTP]: " x; SMTP=${x:-$SMTP}
+read -rp "Your name, as it shows on mail you send: " NAME
+read -rsp "App password (hidden): " PASS; echo
+PASS=${PASS// /}   # Yahoo shows it in groups of four; the spaces aren't part of it
+[ -n "$PASS" ] || { echo "No password given."; exit 1; }
+
+echo "Checking it with $IMAP ..."
+# The password goes to curl on stdin (a config file), never on its command line.
+esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+if ! out=$(printf 'user = "%s:%s"\n' "$(esc "$ADDRESS")" "$(esc "$PASS")" |
+  curl -sS --max-time 30 -K - --url "imaps://$IMAP:993/" -X 'EXAMINE INBOX' 2>&1); then
+  echo "Sign-in failed: $out"
+  echo "Nothing was changed. Check the address and make a new app password."
+  exit 1
+fi
+echo "Signed in. $(grep -o '[0-9]* EXISTS' <<<"$out" | head -1 | sed 's/ EXISTS/ messages in the inbox./')"
+
+# Plain KEY=value lines (no quoting): the server reads them as they are.
+umask 077
+tmp=$(mktemp "$HOME_DIR/secrets/.account.XXXXXX")
+{
+  printf 'INKWELL_ADDRESS=%s\n' "$ADDRESS"
+  printf 'INKWELL_NAME=%s\n' "$NAME"
+  printf 'INKWELL_IMAP_HOST=%s\n' "$IMAP"
+  printf 'INKWELL_SMTP_HOST=%s\n' "$SMTP"
+  printf 'INKWELL_PASSWORD=%s\n' "$PASS"
+} >"$tmp"
+[ -f "$FILE" ] && cp -p "$FILE" "$FILE.previous"
+mv "$tmp" "$FILE"
+sudo chown "$OWNER:$OWNER" "$FILE" "$FILE.previous" 2>/dev/null || true
+echo "Saved. Inkwell picks it up within a few seconds and starts downloading your mail."

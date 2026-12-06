@@ -1,0 +1,35 @@
+# Inkwell on laptop-server (/srv/services/inkwell). Deployed by deploy/auto-deploy.sh from main,
+# which puts the commit's source in ./src and its version in ./.env.
+#
+# Devices open https://<this machine's Tailscale name>:6443 (tailscale serve on the host, 6443 ->
+# 127.0.0.1:8785). The port is published on localhost only, so Tailscale is the only way in.
+services:
+  inkwell:
+    build:
+      context: ./src
+      dockerfile: deploy/Dockerfile
+      args:
+        INKWELL_UI: ${INKWELL_UI:-dev}
+    image: inkwell:local
+    container_name: inkwell
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:8785:8785
+    volumes:
+      # mail.db: the copy of the mailbox (re-downloadable, not backed up).
+      # state.db: deletions, archive, labels, rules, spam training, drafts, devices (backed up).
+      - ./data:/data
+      # account.env: the address and app password, written by inkwell-mail-login (mode 600).
+      - ./secrets:/secrets:ro
+    environment:
+      TZ: America/New_York
+      INKWELL_COMMIT: ${INKWELL_COMMIT:-}
+      INKWELL_SUBJECT: ${INKWELL_SUBJECT:-}
+      INKWELL_DEPLOYED_AT: ${INKWELL_DEPLOYED_AT:-}
+      INKWELL_UI: ${INKWELL_UI:-dev}
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

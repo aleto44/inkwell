@@ -1,0 +1,387 @@
+// The HTTP API. Everything under /api needs a device token (Authorization: Bearer ...), except
+// /api/ping (health check), /api/version and /api/pair.
+
+import { Hono } from 'hono';
+import type { DB } from './db.ts';
+import { getMeta } from './db.ts';
+import { ACTIONS, VIEWS, act, counts, emptyView, full, list, markViewRead, parsed, row, thread, type Action } from './mailbox.ts';
+import { checkToken, listClients, redeem, removeClient } from './clients.ts';
+import { applyFilingRulesWith, applySpamRules, listRules, ruleWhere, trainingSize, type Rule } from './spam.ts';
+import { readSource, realAttachments } from './ingest.ts';
+import { remoteImages, renderHtml, withInlineImages } from './render.ts';
+import { smtpSend, type Outgoing, type Sender } from './send.ts';
+import { subscribe, unsubscribe, vapidKeys } from './push.ts';
+import type { Syncer } from './sync.ts';
+
+export interface AppOptions {
+  version?: Record<string, string>;
+  syncer?: Syncer;
+  send?: Sender;
+}
+
+type Env = { Variables: { client: { id: number; name: string } } };
+
+const LABEL_COLORS = ['#8b7cff', '#3ec7ff', '#33d69f', '#ffb547', '#ff6b8b', '#c77dff', '#5ee0d0', '#ff8f5a'];
+const MAX_UPLOAD = 25 * 1024 * 1024;
+
+export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
+  const app = new Hono<Env>();
+  const send = opts.send ?? smtpSend;
+
+  app.get('/api/ping', (c) => c.text('ok'));
+  app.get('/api/version', (c) => c.json(opts.version ?? {}));
+
+  app.post('/api/pair', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { code?: unknown; name?: unknown };
+    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 60) : 'device';
+    const token = typeof body.code === 'string' ? redeem(db, body.code, name) : null;
+    if (!token) return c.json({ error: 'That code is wrong or has expired. Make a new one on the server.' }, 403);
+    return c.json({ token });
+  });
+
+  app.use('/api/*', async (c, next) => {
+    const auth = c.req.header('authorization') ?? '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : (c.req.query('token') ?? '');
+    const client = token ? checkToken(db, token) : null;
+    if (!client) return c.json({ error: 'not signed in' }, 401);
+    c.set('client', client);
+    c.header('Cache-Control', 'no-store');
+    await next();
+  });
+
+  // ── Status ──
+  app.get('/api/status', (c) => {
+    const demo = getMeta(db, 'demo') === '1';
+    const s = demo
+      ? { state: 'idle', address: 'jordan@example.com', error: null, lastRound: Date.now() - 40_000, progress: null }
+      : (opts.syncer?.status ?? { state: 'no-account', address: null, error: null, lastRound: null, progress: null });
+    const folders = db.prepare('SELECT path, name, special, server_count AS server, local_count AS local, last_sync AS lastSync FROM folders ORDER BY path').all();
+    const labels = db.prepare('SELECT id, name, color FROM st.labels ORDER BY name COLLATE NOCASE').all();
+    const acct = opts.syncer?.account();
+    return c.json({
+      sync: s,
+      name: demo ? 'Jordan Lee' : (acct?.name ?? ''),
+      firstDownloadDone: getMeta(db, 'first_download_done') === '1',
+      counts: counts(db),
+      folders,
+      labels,
+      spamFilter: trainingSize(db),
+    });
+  });
+
+  app.post('/api/sync', (c) => {
+    opts.syncer?.wake();
+    return c.json({ ok: true });
+  });
+
+  // ── Messages ──
+  app.get('/api/messages', (c) => {
+    const view = c.req.query('view') ?? 'inbox';
+    if (!(VIEWS as readonly string[]).includes(view) && !/^(folder|label):./.test(view)) return c.json({ error: 'no such view' }, 400);
+    try {
+      const t = performance.now();
+      const res = list(db, { view, q: c.req.query('q'), cursor: c.req.query('cursor'), limit: Number(c.req.query('limit') ?? 50) });
+      return c.json({ ...res, ms: Math.round((performance.now() - t) * 10) / 10 });
+    } catch (e) {
+      // A search the index can't read (stray quotes, say) finds nothing rather than failing.
+      if (/fts5|MATCH/i.test((e as Error).message)) return c.json({ items: [], cursor: null, error: 'search' });
+      throw e;
+    }
+  });
+
+  app.get('/api/messages/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    const msg = await full(db, id);
+    if (!msg) return c.json({ error: 'no such message' }, 404);
+    const p = await parsed(db, id);
+    return c.json({ ...msg, remoteImages: p?.html ? remoteImages(p.html) : 0, conversation: thread(db, id) });
+  });
+
+  app.get('/api/messages/:id/html', async (c) => {
+    const id = Number(c.req.param('id'));
+    const raw = readSource(db, id);
+    const p = await parsed(db, id);
+    if (!raw || !p?.html) return c.text('', 404);
+    const html = renderHtml(await withInlineImages(p, raw), { images: c.req.query('images') === '1' });
+    return c.text(html, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  });
+
+  app.get('/api/messages/:id/attachments/:n', async (c) => {
+    const id = Number(c.req.param('id'));
+    const n = Number(c.req.param('n'));
+    const raw = readSource(db, id);
+    if (!raw) return c.text('not found', 404);
+    const { default: PostalMime } = await import('postal-mime');
+    const email = await PostalMime.parse(raw, { attachmentEncoding: 'arraybuffer' });
+    const a = email.attachments[n];
+    if (!a) return c.text('not found', 404);
+    const name = (a.filename ?? 'attachment').replace(/["\\\r\n]/g, '_');
+    return c.body(new Uint8Array(a.content as ArrayBuffer), 200, {
+      'Content-Type': a.mimeType || 'application/octet-stream',
+      'Content-Disposition': `${c.req.query('inline') ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(a.filename ?? 'attachment')}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+    });
+  });
+
+  app.get('/api/messages/:id/source', (c) => {
+    const raw = readSource(db, Number(c.req.param('id')));
+    if (!raw) return c.text('not found', 404);
+    return c.body(new Uint8Array(raw), 200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  });
+
+  app.post('/api/actions', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { ids?: unknown; action?: unknown; label?: unknown };
+    const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is number => Number.isInteger(x)).slice(0, 5000) : [];
+    if (!ACTIONS.includes(body.action as Action)) return c.json({ error: 'unknown action' }, 400);
+    const n = await act(db, ids, body.action as Action, typeof body.label === 'number' ? body.label : undefined);
+    if (body.action === 'read' || body.action === 'unread' || body.action === 'star' || body.action === 'unstar') opts.syncer?.wake();
+    return c.json({ changed: n, items: ids.map((id) => row(db, id)).filter(Boolean) });
+  });
+
+  app.post('/api/views/:view/read', async (c) => {
+    const n = await markViewRead(db, c.req.param('view'));
+    opts.syncer?.wake();
+    return c.json({ changed: n });
+  });
+
+  app.post('/api/views/spam/empty', async (c) => c.json({ changed: await emptyView(db, 'spam') }));
+
+  app.post('/api/images/allow', async (c) => {
+    const { addr } = (await c.req.json().catch(() => ({}))) as { addr?: unknown };
+    if (typeof addr !== 'string' || !addr.includes('@')) return c.json({ error: 'which sender?' }, 400);
+    db.prepare('INSERT OR IGNORE INTO st.image_senders (addr) VALUES (?)').run(addr.toLowerCase());
+    return c.json({ ok: true });
+  });
+
+  // ── Labels ──
+  app.post('/api/labels', async (c) => {
+    const { name, color } = (await c.req.json().catch(() => ({}))) as { name?: unknown; color?: unknown };
+    if (typeof name !== 'string' || !name.trim()) return c.json({ error: 'name it' }, 400);
+    const n = (db.prepare('SELECT COUNT(*) AS n FROM st.labels').get() as { n: number }).n;
+    const col = typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color) ? color : LABEL_COLORS[n % LABEL_COLORS.length];
+    try {
+      const r = db.prepare('INSERT INTO st.labels (name, color, created_at) VALUES (?, ?, ?)').run(name.trim().slice(0, 40), col, Date.now());
+      return c.json({ id: Number(r.lastInsertRowid), name: name.trim(), color: col });
+    } catch {
+      return c.json({ error: 'There is already a label with that name.' }, 409);
+    }
+  });
+
+  app.patch('/api/labels/:id', async (c) => {
+    const { name, color } = (await c.req.json().catch(() => ({}))) as { name?: unknown; color?: unknown };
+    const id = Number(c.req.param('id'));
+    if (typeof name === 'string' && name.trim()) db.prepare('UPDATE st.labels SET name = ? WHERE id = ?').run(name.trim().slice(0, 40), id);
+    if (typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color)) db.prepare('UPDATE st.labels SET color = ? WHERE id = ?').run(color, id);
+    return c.json({ ok: true });
+  });
+
+  app.delete('/api/labels/:id', (c) => {
+    const id = Number(c.req.param('id'));
+    db.prepare('DELETE FROM st.msg_labels WHERE label_id = ?').run(id);
+    db.prepare('DELETE FROM st.rules WHERE label_id = ?').run(id);
+    db.prepare('DELETE FROM st.labels WHERE id = ?').run(id);
+    return c.body(null, 204);
+  });
+
+  // ── Rules ──
+  app.get('/api/rules', (c) => {
+    const rules = listRules(db).map((r) => ({ ...r, matches: ruleMatches(db, r) }));
+    return c.json({ rules });
+  });
+
+  app.post('/api/rules', async (c) => {
+    const b = (await c.req.json().catch(() => ({}))) as Partial<Rule>;
+    const actions = ['spam', 'notspam', 'archive', 'label'];
+    const fields = ['from', 'domain', 'subject', 'text', 'to'];
+    if (!actions.includes(b.action as string) || !fields.includes(b.field as string) || typeof b.value !== 'string' || !b.value.trim()) {
+      return c.json({ error: 'A rule needs an action, a field and a value.' }, 400);
+    }
+    if (b.action === 'label' && !b.labelId) return c.json({ error: 'Which label?' }, 400);
+    // A rule about the same thing replaces the old one (say "spam from x" after "never spam from x").
+    db.prepare('DELETE FROM st.rules WHERE field = ? AND lower(value) = lower(?) AND action IN (?, ?)').run(
+      b.field!,
+      b.value.trim(),
+      b.action === 'spam' || b.action === 'notspam' ? 'spam' : b.action!,
+      b.action === 'spam' || b.action === 'notspam' ? 'notspam' : b.action!,
+    );
+    const r = db
+      .prepare('INSERT INTO st.rules (action, field, value, label_id, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(b.action!, b.field!, b.value.trim().toLowerCase(), b.labelId ?? null, Date.now());
+    const id = Number(r.lastInsertRowid);
+    if (b.action === 'spam' || b.action === 'notspam') applySpamRules(db);
+    else applyRuleToExisting(db, id);
+    return c.json({ id });
+  });
+
+  app.delete('/api/rules/:id', (c) => {
+    db.prepare('DELETE FROM st.rules WHERE id = ?').run(Number(c.req.param('id')));
+    applySpamRules(db);
+    return c.body(null, 204);
+  });
+
+  // ── Contacts (for the To field) ──
+  app.get('/api/contacts', (c) => {
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    if (!q) return c.json([]);
+    const like = `%${q.replace(/[%_]/g, '')}%`;
+    const rows = db
+      .prepare(
+        `SELECT addr, name FROM contacts WHERE (addr LIKE ? OR lower(name) LIKE ?)
+         ORDER BY (addr LIKE ? OR lower(name) LIKE ?) DESC, score DESC, last DESC LIMIT 8`,
+      )
+      .all(like, like, `${q}%`, `${q}%`);
+    return c.json(rows);
+  });
+
+  // ── Drafts ──
+  app.get('/api/drafts', (c) => {
+    const rows = db.prepare('SELECT id, data, updated_at FROM st.drafts ORDER BY updated_at DESC').all() as { id: string; data: string; updated_at: number }[];
+    return c.json(rows.map((r) => ({ id: r.id, updatedAt: r.updated_at, ...JSON.parse(r.data) })));
+  });
+
+  app.put('/api/drafts/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!/^[\w-]{8,64}$/.test(id)) return c.json({ error: 'bad id' }, 400);
+    const data = await c.req.json().catch(() => null);
+    if (!data || typeof data !== 'object') return c.json({ error: 'bad draft' }, 400);
+    const json = JSON.stringify(data);
+    if (json.length > 1_000_000) return c.json({ error: 'too big' }, 413);
+    db.prepare('INSERT INTO st.drafts (id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at').run(
+      id,
+      json,
+      Date.now(),
+    );
+    return c.json({ ok: true });
+  });
+
+  app.delete('/api/drafts/:id', (c) => {
+    db.prepare('DELETE FROM st.drafts WHERE id = ?').run(c.req.param('id'));
+    return c.body(null, 204);
+  });
+
+  // ── Sending ──
+  app.post('/api/send', async (c) => {
+    const acct = opts.syncer?.account();
+    if (!acct) return c.json({ error: 'No mail account is set up yet.' }, 409);
+    const form = await c.req.formData().catch(() => null);
+    if (!form) return c.json({ error: 'expected a form' }, 400);
+    const list = (k: string) =>
+      String(form.get(k) ?? '')
+        .split(/[,;\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const files = form.getAll('file').filter((f): f is File => typeof f !== 'string');
+    let total = 0;
+    const attachments: Outgoing['attachments'] = [];
+    for (const f of files) {
+      total += f.size;
+      if (total > MAX_UPLOAD) return c.json({ error: 'Attachments can be 25 MB in all.' }, 413);
+      attachments.push({ filename: f.name, contentType: f.type || 'application/octet-stream', content: Buffer.from(await f.arrayBuffer()) });
+    }
+    // Forwarding: the original's attachments go along.
+    const forwardId = Number(form.get('forwardId'));
+    if (forwardId) {
+      const raw = readSource(db, forwardId);
+      const p = await parsed(db, forwardId);
+      if (raw && p) {
+        const { default: PostalMime } = await import('postal-mime');
+        const email = await PostalMime.parse(raw, { attachmentEncoding: 'arraybuffer' });
+        const keep = new Set(realAttachments(p).map((a) => p.attachments.indexOf(a)));
+        email.attachments.forEach((a, i) => {
+          if (!keep.has(i)) return;
+          total += (a.content as ArrayBuffer).byteLength;
+          attachments.push({ filename: a.filename ?? 'attachment', contentType: a.mimeType, content: Buffer.from(a.content as ArrayBuffer) });
+        });
+        if (total > MAX_UPLOAD) return c.json({ error: 'Attachments can be 25 MB in all.' }, 413);
+      }
+    }
+    const msg: Outgoing = {
+      to: list('to'),
+      cc: list('cc'),
+      bcc: list('bcc'),
+      subject: String(form.get('subject') ?? ''),
+      text: String(form.get('text') ?? ''),
+      inReplyTo: (form.get('inReplyTo') as string) || null,
+      references: (form.get('references') as string) || null,
+      attachments,
+    };
+    if (!msg.to.length && !msg.cc.length && !msg.bcc.length) return c.json({ error: 'Who is it to?' }, 400);
+    const bad = [...msg.to, ...msg.cc, ...msg.bcc].find((a) => !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(a.replace(/^.*<([^>]+)>$/, '$1')));
+    if (bad) return c.json({ error: `"${bad}" isn't an email address.` }, 400);
+    try {
+      const res = await send(acct, msg);
+      const replyTo = Number(form.get('replyToId'));
+      if (replyTo) {
+        const r = db.prepare('SELECT folder, uidvalidity, uid FROM messages WHERE id = ?').get(replyTo) as { folder: string; uidvalidity: number; uid: number } | undefined;
+        if (r) {
+          db.prepare('UPDATE messages SET answered = 1 WHERE id = ?').run(replyTo);
+          db.prepare('INSERT INTO pending (folder, uidvalidity, uid, flag, value, created_at) VALUES (?, ?, ?, ?, 1, ?)').run(r.folder, r.uidvalidity, r.uid, '\\Answered', Date.now());
+        }
+      }
+      const draft = form.get('draftId');
+      if (typeof draft === 'string') db.prepare('DELETE FROM st.drafts WHERE id = ?').run(draft);
+      for (const a of [...msg.to, ...msg.cc, ...msg.bcc]) {
+        const addr = a.replace(/^.*<([^>]+)>$/, '$1').toLowerCase();
+        db.prepare(`INSERT INTO contacts (addr, score, last) VALUES (?, 5, ?) ON CONFLICT (addr) DO UPDATE SET score = score + 5, last = excluded.last`).run(addr, Date.now());
+      }
+      setTimeout(() => opts.syncer?.wake(), 3000);
+      return c.json({ ok: true, messageId: res.messageId });
+    } catch (e) {
+      return c.json({ error: `Not sent: ${(e as Error).message}` }, 502);
+    }
+  });
+
+  // ── Notifications ──
+  app.get('/api/push/key', (c) => c.json({ key: vapidKeys(db).publicKey }));
+  app.post('/api/push/subscribe', async (c) => {
+    const sub = (await c.req.json().catch(() => null)) as { endpoint?: string; keys?: { p256dh: string; auth: string } } | null;
+    if (!sub?.endpoint || !/^https:\/\//.test(sub.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) return c.json({ error: 'bad subscription' }, 400);
+    subscribe(db, c.get('client').id, sub as { endpoint: string; keys: { p256dh: string; auth: string } });
+    return c.json({ ok: true });
+  });
+  app.post('/api/push/unsubscribe', async (c) => {
+    const { endpoint } = (await c.req.json().catch(() => ({}))) as { endpoint?: string };
+    if (endpoint) unsubscribe(db, endpoint);
+    return c.json({ ok: true });
+  });
+
+  // ── Devices ──
+  app.get('/api/clients', (c) => {
+    const me = c.get('client').id;
+    return c.json(listClients(db).map((d) => ({ ...d, current: d.id === me })));
+  });
+  app.delete('/api/clients/:id', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!removeClient(db, id)) return c.json({ error: 'no such device' }, 404);
+    return c.body(null, 204);
+  });
+
+  app.onError((e, c) => {
+    console.error(e);
+    return c.json({ error: e.message }, 500);
+  });
+
+  return app;
+}
+
+function ruleMatches(db: DB, r: Rule): number {
+  try {
+    const w = ruleWhere(r);
+    return (db.prepare(`SELECT COUNT(*) AS n FROM messages m WHERE ${w.sql}`).get(...w.params) as { n: number }).n;
+  } catch {
+    return 0;
+  }
+}
+
+/** Archive and label rules apply to mail that's already here, too. */
+function applyRuleToExisting(db: DB, ruleId: number): void {
+  const ids = (db.prepare('SELECT id FROM messages').all() as { id: number }[]).map((r) => r.id);
+  const rules = listRules(db);
+  const keep = rules.filter((r) => r.id === ruleId);
+  // applyFilingRules applies every filing rule; run it with just this one.
+  for (let i = 0; i < ids.length; i += 5000) {
+    const chunk = ids.slice(i, i + 5000);
+    applyFilingRulesWith(db, chunk, keep);
+  }
+}

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Runs Inkwell's command line inside its container: `inkwell pairing-code`, `inkwell stats`,
+# `inkwell search "from:amazon 2019"`, `inkwell clients`, ... Installed as /usr/local/bin/inkwell.
+if [ -t 0 ] && [ -t 1 ]; then exec docker exec -it inkwell inkwell "$@"; fi
+exec docker exec -i inkwell inkwell "$@"

@@ -1,0 +1,153 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDb, backupState } from '../src/server/db.ts';
+import { parseQuery } from '../src/server/query.ts';
+import { parseMessage, storeMessage, messageKey } from '../src/server/ingest.ts';
+import { act, list, thread } from '../src/server/mailbox.ts';
+import { applySpamRules, rebuildSeed, score, tokens, train } from '../src/server/spam.ts';
+import { sanitize, renderHtml } from '../src/server/render.ts';
+import { createApp } from '../src/server/app.ts';
+import { addClient } from '../src/server/clients.ts';
+import { seedDemo } from '../src/server/demo.ts';
+import { DatabaseSync } from 'node:sqlite';
+
+const fresh = () => openDb(mkdtempSync(join(tmpdir(), 'inkwell-test-')));
+
+const raw = (o: { id: string; from?: string; subject: string; body: string; refs?: string; date?: string }) =>
+  new TextEncoder().encode(
+    `From: ${o.from ?? 'Ann <ann@example.org>'}\r\nTo: me@example.com\r\nSubject: ${o.subject}\r\nMessage-ID: <${o.id}>\r\n` +
+      (o.refs ? `References: <${o.refs}>\r\nIn-Reply-To: <${o.refs}>\r\n` : '') +
+      `Date: ${o.date ?? 'Tue, 3 Mar 2020 10:00:00 +0000'}\r\nContent-Type: text/plain\r\n\r\n${o.body}\r\n`,
+  );
+
+let uid = 0;
+async function add(db: ReturnType<typeof fresh>, folder: string, o: Parameters<typeof raw>[0], seen = false) {
+  const r = raw(o);
+  const p = await parseMessage(r);
+  return storeMessage(db, r, p, { folder, uidvalidity: 1, uid: ++uid, seen, flagged: false, answered: false, size: r.length }, { self: 'me@example.com' })!;
+}
+
+function folders(db: ReturnType<typeof fresh>) {
+  for (const [p, s] of [['INBOX', '\\Inbox'], ['Sent', '\\Sent'], ['Bulk', '\\Junk'], ['Trash', '\\Trash']])
+    db.prepare('INSERT INTO folders (path, name, special) VALUES (?, ?, ?)').run(p, p, s);
+}
+
+test('query: operators and words', () => {
+  const q = parseQuery('from:amazon receipt is:unread year:2019 has:attachment');
+  assert.match(q.match, /sender : "amazon"/);
+  assert.match(q.match, /"receipt"( |$)/, 'only the last word is a prefix');
+  assert.match(parseQuery('rece').match, /"rece"\*/);
+  assert.ok(q.where.includes('m.seen = 0'));
+  assert.ok(q.where.includes('m.attachments > 0'));
+  assert.deepEqual(q.params, [Date.UTC(2019, 0, 1), Date.UTC(2020, 0, 1)]);
+  assert.equal(parseQuery('in:spam x').view, 'spam');
+  assert.equal(parseQuery('in:"My Folder"').view, 'folder:My Folder');
+  assert.equal(parseQuery('"exact phrase" ').match, '"exact phrase"');
+  // A stray quote or odd characters never make a broken MATCH.
+  assert.equal(parseQuery('"""').match, '');
+});
+
+test('message key: Message-ID, else a hash', () => {
+  assert.equal(messageKey({ messageId: 'abc@x', date: 1, from: { name: '', addr: 'a@b' }, subject: 's' }), 'm:abc@x');
+  assert.match(messageKey({ messageId: null, date: 1, from: { name: '', addr: 'a@b' }, subject: 's' }), /^h:[0-9a-f]{24}$/);
+});
+
+test('views, search, threads, local delete', async () => {
+  const db = fresh();
+  folders(db);
+  const a = await add(db, 'INBOX', { id: 'a@x', subject: 'Quarterly receipts', body: 'Your receipt for the kayak rental' });
+  const b = await add(db, 'Sent', { id: 'b@x', from: 'Me <me@example.com>', subject: 'Re: Quarterly receipts', body: 'thanks', refs: 'a@x' });
+  await add(db, 'Bulk', { id: 'c@x', from: 'Spam <s@spam.example>', subject: 'WIN', body: 'prize' });
+  assert.equal(list(db, { view: 'inbox' }).items.length, 1);
+  assert.equal(list(db, { view: 'spam' }).items.length, 1);
+  assert.equal(list(db, { view: 'all' }).items.length, 2);
+  const s = list(db, { view: 'all', q: 'kayak' });
+  assert.equal(s.items.length, 1);
+  assert.match(s.items[0].hit!.body, /\u0002kayak\u0003/);
+  assert.equal(list(db, { view: 'all', q: 'receipt' }).items.length, 2, 'stemming: receipts ~ receipt');
+  assert.equal(thread(db, a).map((t) => t.id).join(), [a, b].join());
+  await act(db, [a], 'delete');
+  assert.equal(list(db, { view: 'inbox' }).items.length, 0);
+  assert.equal(list(db, { view: 'deleted' }).items.length, 1);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM pending').get() as { n: number }).n, 0, 'deleting sends nothing to the provider');
+  await act(db, [a], 'restore');
+  await act(db, [a], 'read');
+  assert.equal((db.prepare('SELECT flag, value FROM pending').get() as { flag: string }).flag, '\\Seen', 'read marks do go to the provider');
+});
+
+test('state survives downloading everything again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'inkwell-test-'));
+  let db = openDb(dir);
+  folders(db);
+  const a = await add(db, 'INBOX', { id: 'keep@x', subject: 'Hello', body: 'hi' });
+  await act(db, [a], 'archive');
+  // Lose the mail copy, keep state.db (what backups hold).
+  const backup = join(dir, 'state-copy.db');
+  backupState(db, backup);
+  db.close();
+  const dir2 = mkdtempSync(join(tmpdir(), 'inkwell-test-'));
+  const { copyFileSync } = await import('node:fs');
+  copyFileSync(backup, join(dir2, 'state.db'));
+  db = openDb(dir2);
+  folders(db);
+  await add(db, 'INBOX', { id: 'keep@x', subject: 'Hello', body: 'hi' });
+  assert.equal(list(db, { view: 'inbox' }).items.length, 0);
+  assert.equal(list(db, { view: 'archive' }).items.length, 1);
+});
+
+test('spam rules and the learning filter', async () => {
+  const db = fresh();
+  folders(db);
+  const x = await add(db, 'INBOX', { id: 'r1@x', from: 'Deals <deals@promo.example>', subject: 'Sale', body: 'buy now' });
+  db.prepare("INSERT INTO st.rules (action, field, value, created_at) VALUES ('spam', 'domain', 'promo.example', 0)").run();
+  applySpamRules(db);
+  assert.equal(list(db, { view: 'spam' }).items[0].id, x);
+  const spam = Array.from({ length: 50 }, (_, i) => ({ toks: tokens({ subject: `cheap pills ${i}`, text: 'viagra casino winner claim prize', from: { name: '', addr: `x${i}@bad.example` }, html: null }), spam: true }));
+  const ham = Array.from({ length: 50 }, (_, i) => ({ toks: tokens({ subject: `meeting notes ${i}`, text: 'lunch tomorrow with the team about the project', from: { name: '', addr: `y${i}@work.example` }, html: null }), spam: false }));
+  rebuildSeed(db, [...spam, ...ham]);
+  const bad = score(db, tokens({ subject: 'claim your prize', text: 'casino winner viagra', from: { name: '', addr: 'z@bad.example' }, html: null }))!;
+  const good = score(db, tokens({ subject: 'project lunch', text: 'notes about the team meeting tomorrow', from: { name: '', addr: 'q@work.example' }, html: null }))!;
+  assert.ok(bad > 0.9, `spam scored ${bad}`);
+  assert.ok(good < 0.1, `ham scored ${good}`);
+  train(db, 'm:t@x', ['word'], true);
+  train(db, 'm:t@x', ['word'], false);
+  assert.deepEqual({ ...(db.prepare("SELECT spam, ham FROM st.bayes_user WHERE token = 'word'").get() as object) }, { spam: 0, ham: 1 }, 'relearning undoes the old lesson');
+});
+
+test('HTML is made safe', async () => {
+  const s = sanitize('<p onclick="x()">hi</p><script>alert(1)</script><a href="javascript:alert(1)">x</a><meta http-equiv="refresh" content="0;url=http://e">');
+  assert.doesNotMatch(s, /script|onclick|javascript:|refresh/i);
+  const p = await parseMessage(new TextEncoder().encode('Subject: x\r\nContent-Type: text/html\r\n\r\n<img src="https://t.example/p.gif">'));
+  assert.match(renderHtml(p, { images: false }), /img-src data: cid:;/);
+  assert.match(renderHtml(p, { images: true }), /img-src data: cid: https: http:/);
+});
+
+test('API: pairing, listing, actions', async () => {
+  const db = fresh();
+  await seedDemo(db);
+  const app = createApp(db);
+  assert.equal((await app.request('/api/messages')).status, 401);
+  const token = addClient(db, 'test');
+  const h = { Authorization: `Bearer ${token}` };
+  const inbox = (await (await app.request('/api/messages?view=inbox&limit=200', { headers: h })).json()) as { items: { id: number }[] };
+  assert.ok(inbox.items.length > 5);
+  const one = (await (await app.request(`/api/messages/${inbox.items[0].id}`, { headers: h })).json()) as { subject: string; conversation: unknown[] };
+  assert.ok(one.subject);
+  const res = await app.request('/api/actions', { method: 'POST', headers: { ...h, 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: [inbox.items[0].id], action: 'archive' }) });
+  assert.equal(res.status, 200);
+  const after = (await (await app.request('/api/messages?view=inbox&limit=200', { headers: h })).json()) as { items: unknown[] };
+  assert.equal(after.items.length, inbox.items.length - 1);
+  const search = (await (await app.request('/api/messages?view=all&q=' + encodeURIComponent('"unbalanced'), { headers: h })).json()) as { items: unknown[] };
+  assert.ok(Array.isArray(search.items));
+});
+
+test('demo data has no real-looking addresses', async () => {
+  const db = fresh();
+  await seedDemo(db);
+  const addrs = (db.prepare('SELECT DISTINCT from_addr FROM messages').all() as { from_addr: string }[]).map((r) => r.from_addr);
+  for (const a of addrs) assert.match(a, /\.(example|example\.com|example\.net|example\.org)$|@example\.(com|net|org)$/, a);
+  void DatabaseSync;
+});

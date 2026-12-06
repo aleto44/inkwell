@@ -1,0 +1,9 @@
+node_modules/
+dist/
+data/
+data-*/
+*.log
+# Mail and account files hold personal data; never commit them.
+*.eml
+account.env*
+.git
