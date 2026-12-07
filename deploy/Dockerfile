@@ -5,11 +5,11 @@
 FROM node:24-bookworm-slim AS build
 WORKDIR /build
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY . .
 ARG INKWELL_UI=dev
 ENV VITE_UI_VERSION=$INKWELL_UI
-RUN npm run build && npm test && npm prune --omit=dev
+RUN npm run build && npm test && npm prune --omit=dev --no-audit --no-fund --offline
 
 # 2. The runtime: Node runs the TypeScript server directly, as uid 1000.
 FROM node:24-bookworm-slim
