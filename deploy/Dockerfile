@@ -1,6 +1,13 @@
 # syntax=docker/dockerfile:1
 # Inkwell's image. On laptop-server it's built by deploy/auto-deploy.sh from the commit on main.
 
+# 0. The server's own packages only. Cached until package-lock.json changes, so deploys never have
+#    to delete the build tools (`npm prune` took 6 minutes of every deploy on this disk).
+FROM node:24-bookworm-slim AS deps
+WORKDIR /deps
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
+
 # 1. Build the PWA. `npm run build` type-checks first and the tests run, so a broken commit never deploys.
 FROM node:24-bookworm-slim AS build
 WORKDIR /build
@@ -9,7 +16,7 @@ RUN npm ci --no-audit --no-fund
 COPY . .
 ARG INKWELL_UI=dev
 ENV VITE_UI_VERSION=$INKWELL_UI
-RUN npm run build && npm test && npm prune --omit=dev --no-audit --no-fund --offline
+RUN npm run build && npm test
 
 # 2. The runtime: Node runs the TypeScript server directly, as uid 1000.
 FROM node:24-bookworm-slim
@@ -23,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && chmod 755 /usr/local/bin/inkwell
 WORKDIR /app
 COPY --from=build /build/package.json ./
-COPY --from=build /build/node_modules ./node_modules
+COPY --from=deps /deps/node_modules ./node_modules
 COPY --from=build /build/src ./src
 COPY --from=build /build/dist ./web
 USER node
