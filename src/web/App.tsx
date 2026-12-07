@@ -320,7 +320,24 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
   const addRule = async (rule: { action: 'spam' | 'notspam'; field: 'from' | 'domain'; value: string }) => {
     try {
       await post('/api/rules', rule);
-      showToast(rule.action === 'spam' ? `Spam from ${rule.value}, from now on` : `${rule.value} is never spam`);
+      // The server has already applied it; take the messages it moves out of this view off the list now
+      // (a refresh only re-reads the first page) and close the message, back to where you came from.
+      const v = rule.value.trim().toLowerCase().replace(/^@/, '');
+      const hits = (i: Item) => {
+        const a = i.from.addr.toLowerCase();
+        return rule.field === 'from' ? a === v : a.endsWith(`@${v}`) || a.endsWith(`.${v}`); // as the server matches it
+      };
+      if (leavesView(effView, rule.action)) {
+        const gone = items.filter(hits).length;
+        setItems((cur) => cur.filter((i) => !hits(i)));
+        setSelected(new Set());
+        if (openId != null) closeReader();
+        showToast(
+          rule.action === 'spam'
+            ? `Spam from ${rule.value}, from now on${gone ? ` · ${gone} hidden` : ''}`
+            : `${rule.value} is never spam${gone ? ` · ${gone} back in your inbox` : ''}`,
+        );
+      } else showToast(rule.action === 'spam' ? `Spam from ${rule.value}, from now on` : `${rule.value} is never spam`);
       load('refresh');
       refreshStatus();
     } catch (e) {
