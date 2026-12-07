@@ -235,6 +235,8 @@ export function MailList(p: ListProps) {
   );
 }
 
+const isSpamView = (v: string) => v === 'spam' || (v.startsWith('spam:') && v !== 'spam:rescued');
+
 function SelectionActions({ view, ids, onAct }: { view: string; ids: number[]; onAct: (ids: number[], a: Action) => void }) {
   return (
     <>
@@ -253,8 +255,8 @@ function SelectionActions({ view, ids, onAct }: { view: string; ids: number[]; o
               <Archive size={19} />
             </button>
           )}
-          <button className="icon-btn" title={view === 'spam' ? 'Not spam' : 'Spam'} onClick={() => onAct(ids, view === 'spam' ? 'notspam' : 'spam')}>
-            {view === 'spam' ? <Inbox size={19} /> : <ShieldAlert size={19} />}
+          <button className="icon-btn" title={isSpamView(view) ? 'Not spam' : 'Spam'} onClick={() => onAct(ids, isSpamView(view) ? 'notspam' : 'spam')}>
+            {isSpamView(view) ? <Inbox size={19} /> : <ShieldAlert size={19} />}
           </button>
           <button className="icon-btn" title="Delete" onClick={() => onAct(ids, 'delete')}>
             <Trash2 size={19} />
@@ -319,7 +321,7 @@ function Row(props: {
   const longPress = useRef<number | null>(null);
   const moved = useRef(false);
 
-  const rightAction: Action | null = props.view === 'deleted' ? 'restore' : props.view === 'archive' ? 'unarchive' : props.view === 'inbox' || props.view === 'starred' ? 'archive' : null;
+  const rightAction: Action | null = isSpamView(props.view) ? 'notspam' : props.view === 'deleted' ? 'restore' : props.view === 'archive' ? 'unarchive' : props.view === 'inbox' || props.view === 'starred' ? 'archive' : null;
   const leftAction: Action = props.view === 'deleted' ? 'restore' : 'delete';
 
   const down = (x: number, y: number) => {
@@ -385,8 +387,8 @@ function Row(props: {
         <div className={`row-under ${dx > 0 ? 'right' : 'left'}`}>
           {dx > 0 ? (
             <span className="u" style={{ transform: `scale(${0.8 + progress * 0.3})`, opacity: 0.5 + progress / 2 }}>
-              {rightAction === 'restore' || rightAction === 'unarchive' ? <RotateCcw size={20} /> : <Archive size={20} />}
-              {rightAction === 'unarchive' ? 'Inbox' : rightAction === 'restore' ? 'Restore' : 'Archive'}
+              {rightAction === 'notspam' ? <Inbox size={20} /> : rightAction === 'restore' || rightAction === 'unarchive' ? <RotateCcw size={20} /> : <Archive size={20} />}
+              {rightAction === 'notspam' ? 'Not spam' : rightAction === 'unarchive' ? 'Inbox' : rightAction === 'restore' ? 'Restore' : 'Archive'}
             </span>
           ) : (
             <span className="u" style={{ transform: `scale(${0.8 + progress * 0.3})`, opacity: 0.5 + progress / 2 }}>
@@ -435,7 +437,7 @@ function Row(props: {
           <div className="row-subject">{it.hit?.subject ? <Marked text={it.hit.subject} /> : it.subject || '(no subject)'}</div>
           <div className="row-snippet">{it.hit?.body ? <Marked text={it.hit.body} /> : it.snippet}</div>
           <div className="row-meta">
-            {it.spam && props.view !== 'spam' && <span className="pill spam">Spam</span>}
+            {it.spam && !isSpamView(props.view) && <span className="pill spam">Spam</span>}
             {it.attachments > 0 && (
               <span className="pill file">
                 <Paperclip size={12} /> {it.attachments}

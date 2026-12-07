@@ -1,4 +1,4 @@
-import { Archive, FilePen, Folder, Inbox, Mails, Send, Settings, ShieldAlert, SquarePen, Star, Trash2 } from 'lucide-react';
+import { Archive, FilePen, Folder, Inbox, Mails, Send, Settings, ShieldAlert, ShieldCheck, SquarePen, Star, Trash2 } from 'lucide-react';
 import type { Status } from '../api.ts';
 import { Logo } from './bits.tsx';
 import { relative } from '../util.ts';
@@ -9,6 +9,7 @@ const MAIN = [
   { view: 'sent', name: 'Sent', icon: Send },
   { view: 'archive', name: 'Archive', icon: Archive },
   { view: 'all', name: 'All mail', icon: Mails },
+  { view: 'filters', name: 'Spam filters', icon: ShieldCheck },
   { view: 'spam', name: 'Spam', icon: ShieldAlert },
   { view: 'deleted', name: 'Deleted', icon: Trash2 },
 ];
@@ -24,6 +25,7 @@ export function Sidebar(props: {
   onCompose: () => void;
   onDrafts: () => void;
   onSettings: () => void;
+  onFilters: () => void;
 }) {
   const { status, view, screen } = props;
   const s = status?.sync;
@@ -43,7 +45,11 @@ export function Sidebar(props: {
         <SquarePen size={18} /> Compose
       </button>
       {MAIN.map((m) => (
-        <button key={m.view} className={`nav-item ${screen === 'mail' && view === m.view ? 'active' : ''}`} onClick={() => props.onView(m.view)}>
+        <button
+          key={m.view}
+          className={`nav-item ${m.view === 'filters' ? (screen === 'filters' || (screen === 'mail' && view.startsWith('spam:')) ? 'active' : '') : screen === 'mail' && view === m.view ? 'active' : ''}`}
+          onClick={() => (m.view === 'filters' ? props.onFilters() : props.onView(m.view))}
+        >
           <m.icon size={19} />
           {m.name}
           {count(m.view) > 0 && <span className="count">{count(m.view).toLocaleString()}</span>}

@@ -440,3 +440,19 @@ mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 4px; pa
   .msg-time .long { display: none; }
   .msg-time .short { display: inline; }
 }
+
+/* Spam filters page */
+.reason { display: flex; align-items: center; gap: 14px; width: 100%; padding: 12px 10px; border-radius: 14px; text-align: left; transition: background 0.15s; }
+.reason + .reason { border-top: 1px solid var(--line); border-radius: 0; }
+.reason:hover:not([disabled]) { background: var(--panel-2); border-radius: 14px; }
+.reason[disabled] { cursor: default; }
+.reason[disabled] .reason-chev { opacity: 0; }
+.reason-icon { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; flex: none; background: rgba(255, 92, 122, 0.12); color: var(--bad); }
+.reason-icon.good { background: rgba(61, 220, 151, 0.12); color: var(--good); }
+.reason-text { flex: 1; min-width: 0; }
+.reason-text b { display: block; font-weight: 650; }
+.reason-text small { display: block; color: var(--text-3); font-size: 12.5px; line-height: 1.4; margin-top: 2px; }
+.reason-count { font-weight: 700; font-size: 17px; font-variant-numeric: tabular-nums; }
+.reason[disabled] .reason-count { color: var(--text-3); font-weight: 500; }
+.reason-chev { color: var(--text-3); flex: none; }
+.rule button.what { background: none; padding: 0; }

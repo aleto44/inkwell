@@ -188,3 +188,30 @@ test('import: mbox files, folders, duplicates', async () => {
   // Importing again adds nothing.
   assert.equal((await importPath(db, join(dir, 'export'), { self: 'me@example.com', log: () => {} })).added, 0);
 });
+
+test('spam filters page: each hidden message has one reason, and rescued mail is listed', async () => {
+  const db = fresh();
+  folders(db);
+  const viaRule = await add(db, 'INBOX', { id: 's1@x', from: 'Deals <d@promo.example>', subject: 'Sale', body: 'x' });
+  await add(db, 'Bulk', { id: 's2@x', from: 'Spam <s@spam.example>', subject: 'WIN', body: 'x' });
+  await add(db, 'Bulk', { id: 's3@x', from: 'Friend <f@friend.example>', subject: 'Hi', body: 'x' });
+  const mine = await add(db, 'INBOX', { id: 's4@x', subject: 'Annoying', body: 'x' });
+  db.prepare("INSERT INTO st.rules (action, field, value, created_at) VALUES ('spam', 'domain', 'promo.example', 0)").run();
+  db.prepare("INSERT INTO st.rules (action, field, value, created_at) VALUES ('notspam', 'from', 'f@friend.example', 1)").run();
+  applySpamRules(db);
+  await act(db, [mine], 'spam');
+  const ids = (view: string) => list(db, { view }).items.map((i) => i.subject).sort();
+  assert.deepEqual(ids('spam:rules'), ['Sale']);
+  assert.deepEqual(ids('spam:provider'), ['WIN']);
+  assert.deepEqual(ids('spam:you'), ['Annoying']);
+  assert.deepEqual(ids('spam:rescued'), ['Hi']);
+  assert.deepEqual(ids('spam').length, 3);
+  const app = createApp(db);
+  const h = { Authorization: `Bearer ${addClient(db, 't')}` };
+  const sum = (await (await app.request('/api/spam/summary', { headers: h })).json()) as { reasons: Record<string, number>; rules: { action: string; count: number; id: number }[] };
+  assert.deepEqual(sum.reasons, { 'spam:you': 1, 'spam:rules': 1, 'spam:provider': 1, 'spam:filter': 0, 'spam:rescued': 1 });
+  assert.deepEqual(sum.rules.map((r) => [r.action, r.count]).sort(), [['notspam', 1], ['spam', 1]]);
+  const byRule = (await (await app.request(`/api/messages?view=spam:rule:${sum.rules.find((r) => r.action === 'spam')!.id}`, { headers: h })).json()) as { items: { id: number }[] };
+  assert.deepEqual(byRule.items.map((i) => i.id), [viaRule]);
+  assert.equal((await app.request('/api/views/inbox/read', { method: 'POST', headers: h })).status, 404, 'mark-all is gone');
+});

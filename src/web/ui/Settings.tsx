@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
-  ArrowLeft, Bell, Filter, Mail, Menu, Monitor, Moon, Palette, Plus, ShieldCheck, Smartphone, Sun, Tag, Trash2, Info,
+  ArrowLeft, Bell, Mail, Menu, Monitor, Moon, Palette, Plus, ShieldCheck, Smartphone, Sun, Tag, Trash2, Info,
 } from 'lucide-react';
-import { api, post, setToken, type Rule, type Status } from '../api.ts';
+import { api, post, setToken, type Status } from '../api.ts';
 import { Switch } from './bits.tsx';
 import { relative } from '../util.ts';
 import { pushState, enablePush, disablePush } from '../push.ts';
@@ -17,8 +17,6 @@ interface Device {
   current: boolean;
 }
 
-const FIELD_NAMES: Record<Rule['field'], string> = { from: 'From', domain: 'Domain', subject: 'Subject has', text: 'Anywhere', to: 'To' };
-const ACTION_NAMES: Record<Rule['action'], string> = { spam: 'Spam', notspam: 'Never spam', archive: 'Skip inbox', label: 'Label' };
 
 export function Settings(props: {
   status: Status | null;
@@ -28,25 +26,20 @@ export function Settings(props: {
   onBack: () => void;
   onChanged: () => void;
   toast: (t: string) => void;
+  onOpenFilters: () => void;
 }) {
   const s = props.status;
-  const [rules, setRules] = useState<Rule[]>([]);
   const [devices, setDevices] = useState<Device[]>([]);
   const [push, setPush] = useState<'on' | 'off' | 'unsupported' | 'denied'>('off');
-  const [newRule, setNewRule] = useState<{ action: Rule['action']; field: Rule['field']; value: string; labelId: number | null }>({ action: 'spam', field: 'from', value: '', labelId: null });
   const [newLabel, setNewLabel] = useState('');
-  const [err, setErr] = useState<string | null>(null);
 
-  const loadRules = () => api<{ rules: Rule[] }>('/api/rules').then((r) => setRules(r.rules));
   useEffect(() => {
-    loadRules();
     api<Device[]>('/api/clients').then(setDevices);
     pushState().then(setPush);
   }, []);
 
   const p = s?.sync.progress;
   const pct = p && p.total ? Math.round((p.done / p.total) * 100) : null;
-  const labelName = (id: number | null) => s?.labels.find((l) => l.id === id)?.name ?? '?';
 
   return (
     <div className="pane">
@@ -179,81 +172,9 @@ export function Settings(props: {
                 ? ` It has learned from ${s.spamFilter.spam.toLocaleString()} spam and ${s.spamFilter.ham.toLocaleString()} good messages.`
                 : ' It starts filtering once it has seen enough of both kinds; the first full download teaches it.'}
             </p>
-          </div>
-
-          <div className="card">
-            <h3>
-              <Filter size={19} /> Rules
-            </h3>
-            <p className="hint">They apply to mail already here and to everything that arrives.</p>
-            {rules.map((r) => (
-              <div className="rule" key={r.id}>
-                <span className={`tag-action ${r.action}`}>{r.action === 'label' ? labelName(r.labelId) : ACTION_NAMES[r.action]}</span>
-                <div className="what">
-                  <small>{FIELD_NAMES[r.field]}</small>
-                  <b>{r.value}</b>
-                </div>
-                <span style={{ color: 'var(--text-3)', fontSize: 12 }}>{r.matches.toLocaleString()}</span>
-                <button
-                  className="icon-btn"
-                  aria-label="Delete rule"
-                  onClick={() => api(`/api/rules/${r.id}`, { method: 'DELETE' }).then(() => (loadRules(), props.onChanged()))}
-                >
-                  <Trash2 size={17} />
-                </button>
-              </div>
-            ))}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 14 }}>
-              <select className="input" value={newRule.action} onChange={(e) => setNewRule({ ...newRule, action: e.target.value as Rule['action'] })}>
-                <option value="spam">Send to spam</option>
-                <option value="notspam">Never spam</option>
-                <option value="archive">Skip the inbox</option>
-                <option value="label">Add a label</option>
-              </select>
-              <select className="input" value={newRule.field} onChange={(e) => setNewRule({ ...newRule, field: e.target.value as Rule['field'] })}>
-                <option value="from">when from (address)</option>
-                <option value="domain">when from (domain)</option>
-                <option value="subject">when subject has</option>
-                <option value="to">when sent to</option>
-                <option value="text">when it says</option>
-              </select>
-              {newRule.action === 'label' && (
-                <select className="input" style={{ gridColumn: 'span 2' }} value={newRule.labelId ?? ''} onChange={(e) => setNewRule({ ...newRule, labelId: Number(e.target.value) || null })}>
-                  <option value="">Pick a label</option>
-                  {s?.labels.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.name}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <input
-                className="input"
-                style={{ gridColumn: 'span 2' }}
-                placeholder={newRule.field === 'domain' ? 'example.com' : newRule.field === 'from' ? 'someone@example.com' : 'words'}
-                value={newRule.value}
-                onChange={(e) => setNewRule({ ...newRule, value: e.target.value })}
-              />
-            </div>
-            {err && <p className="error-text">{err}</p>}
-            <div className="row-btns" style={{ marginTop: 10 }}>
-              <button
-                className="btn primary"
-                disabled={!newRule.value.trim()}
-                onClick={() =>
-                  post('/api/rules', newRule)
-                    .then(() => {
-                      setErr(null);
-                      setNewRule({ ...newRule, value: '' });
-                      loadRules();
-                      props.onChanged();
-                    })
-                    .catch((e) => setErr(e.message))
-                }
-              >
-                <Plus size={17} /> Add rule
-              </button>
-            </div>
+            <button className="btn" onClick={props.onOpenFilters}>
+              Rules, and what's hidden as spam
+            </button>
           </div>
 
           <div className="card">

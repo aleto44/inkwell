@@ -8,6 +8,7 @@ import { Reader } from './ui/Reader.tsx';
 import { Sidebar } from './ui/Sidebar.tsx';
 import { Compose, type Draft } from './ui/Compose.tsx';
 import { Settings, type Theme } from './ui/Settings.tsx';
+import { SpamFilters } from './ui/SpamFilters.tsx';
 import { Pair } from './ui/Pair.tsx';
 import { Sheet } from './ui/bits.tsx';
 import { displayName, longTime, replyAllList, uid, viewTitle } from './util.ts';
@@ -24,8 +25,8 @@ const DONE: Partial<Record<Action, string>> = {
 function leavesView(view: string, a: Action): boolean {
   if (a === 'delete') return view !== 'deleted' && view !== 'anywhere';
   if (a === 'restore') return view === 'deleted';
-  if (a === 'spam') return view !== 'spam' && view !== 'anywhere' && view !== 'deleted';
-  if (a === 'notspam') return view === 'spam';
+  if (a === 'spam') return view === 'spam:rescued' || (!view.startsWith('spam') && view !== 'anywhere' && view !== 'deleted');
+  if (a === 'notspam') return view === 'spam' || (view.startsWith('spam:') && view !== 'spam:rescued');
   if (a === 'archive') return view === 'inbox';
   if (a === 'unarchive') return view === 'archive';
   if (a === 'unstar') return view === 'starred';
@@ -89,7 +90,11 @@ export function App() {
 function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void }) {
   const wide = useMedia('(min-width: 1000px)');
   const [status, setStatus] = useState<Status | null>(null);
-  const [screen, setScreen] = useState<'mail' | 'settings'>(() => (location.pathname === '/settings' ? 'settings' : 'mail'));
+  const [screen, setScreen] = useState<'mail' | 'settings' | 'filters'>(() =>
+    location.pathname === '/settings' ? 'settings' : location.pathname === '/filters' ? 'filters' : 'mail',
+  );
+  // The title of a view opened from the Spam filters page ("Hidden by: x").
+  const [customTitle, setCustomTitle] = useState<string | null>(null);
   const [view, setView] = useState('inbox');
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -196,7 +201,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       const m = location.pathname.match(/^\/m\/(\d+)/);
       if (m) setOpenId(Number(m[1]));
       else closeReader(false);
-      setScreen(location.pathname === '/settings' ? 'settings' : 'mail');
+      setScreen(location.pathname === '/settings' ? 'settings' : location.pathname === '/filters' ? 'filters' : 'mail');
     };
     window.addEventListener('popstate', pop);
     return () => window.removeEventListener('popstate', pop);
@@ -222,8 +227,9 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     }
   };
 
-  const goView = (v: string) => {
+  const goView = (v: string, title: string | null = null) => {
     setScreen('mail');
+    setCustomTitle(title);
     setDrawer(false);
     setSelected(new Set());
     setSearching(false);
@@ -326,11 +332,13 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     return () => window.removeEventListener('keydown', k);
   });
 
-  const title = useMemo(() => viewTitle(view, status?.labels ?? [], status?.folders ?? []), [view, status]);
+  const title = useMemo(() => customTitle ?? viewTitle(view, status?.labels ?? [], status?.folders ?? []), [view, status, customTitle]);
   const subtitle = (() => {
     const s = status?.sync;
     if (!s) return '';
     if (s.state === 'no-account') return 'No mail account set up yet';
+    if (view === 'spam:rescued') return "Yahoo called these spam; they're in your inbox";
+    if (view.startsWith('spam:')) return 'Hidden as spam. "Not spam" brings one back.';
     if (s.progress && s.progress.total) return `Downloading your mail · ${Math.round((s.progress.done / s.progress.total) * 100)}%`;
     if (view === 'inbox') return status!.counts.inbox ? `${status!.counts.inbox.toLocaleString()} unread` : 'All caught up';
     return s.address ?? '';
@@ -345,6 +353,13 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       onView={goView}
       onCompose={() => (setDrawer(false), setCompose({ id: uid(), to: [], cc: [], bcc: [], subject: '', text: '' }))}
       onDrafts={() => (setDrawer(false), setDraftsOpen(true))}
+      onFilters={() => {
+        setDrawer(false);
+        setOpenId(null);
+        setCustomTitle(null);
+        history.pushState({}, '', '/filters');
+        setScreen('filters');
+      }}
       onSettings={() => {
         setDrawer(false);
         setOpenId(null);
@@ -358,9 +373,20 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
   return (
     <>
       <div className="aurora" />
-      <div className={`app ${!readerOpen && wide && screen === 'mail' ? '' : ''} ${screen === 'settings' ? 'no-reader' : ''}`}>
+      <div className={`app ${!readerOpen && wide && screen === 'mail' ? '' : ''} ${screen !== 'mail' ? 'no-reader' : ''}`}>
         <aside className="pane sidebar">{sidebar}</aside>
-        {screen === 'settings' ? (
+        {screen === 'filters' ? (
+          <SpamFilters
+            status={status}
+            onMenu={() => setDrawer(true)}
+            onOpenView={(v, t) => {
+              history.pushState({}, '', '/');
+              goView(v, t);
+            }}
+            onChanged={() => (refreshStatus(), load('refresh'))}
+            toast={showToast}
+          />
+        ) : screen === 'settings' ? (
           <Settings
             status={status}
             theme={theme}
@@ -369,6 +395,10 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
             onBack={() => goView(view)}
             onChanged={() => (refreshStatus(), load('refresh'))}
             toast={showToast}
+            onOpenFilters={() => {
+              history.pushState({}, '', '/filters');
+              setScreen('filters');
+            }}
           />
         ) : (
           <>
@@ -412,11 +442,6 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
                         }
                       >
                         Empty
-                      </button>
-                    )}
-                    {view === 'inbox' && (status?.counts.inbox ?? 0) > 0 && (
-                      <button className="icon-btn" title="Mark all read" onClick={() => post('/api/views/inbox/read').then(() => (load('refresh'), refreshStatus()))}>
-                        <Check size={20} />
                       </button>
                     )}
                     <button className="icon-btn" title="Check for new mail" onClick={() => post('/api/sync').then(() => setTimeout(() => load('refresh'), 1500))}>

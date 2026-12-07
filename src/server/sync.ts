@@ -451,21 +451,14 @@ export class Syncer {
     });
   }
 
-  /** Sends queued read/star marks. */
+  /**
+   * Sends queued read/star marks, up to 100 messages per IMAP command. Each batch is read from the
+   * database just before it's sent, so a mark removed from the queue meanwhile never goes out.
+   */
   private async pushPending(client: ImapFlow): Promise<void> {
-    const rows = this.db.prepare('SELECT * FROM pending ORDER BY folder, id').all() as {
-      id: number;
-      folder: string;
-      uidvalidity: number;
-      uid: number;
-      flag: string;
-      value: number;
-      tries: number;
-    }[];
-    if (!rows.length) return;
-    const byFolder = new Map<string, typeof rows>();
-    for (const r of rows) byFolder.set(r.folder, [...(byFolder.get(r.folder) ?? []), r]);
-    for (const [folder, items] of byFolder) {
+    type Row = { id: number; folder: string; uidvalidity: number; uid: number; flag: string; value: number; tries: number };
+    const folders = (this.db.prepare('SELECT DISTINCT folder FROM pending').all() as { folder: string }[]).map((r) => r.folder);
+    for (const folder of folders) {
       let lock;
       try {
         lock = await client.getMailboxLock(folder);
@@ -475,19 +468,26 @@ export class Syncer {
       }
       try {
         const uv = client.mailbox ? Number(client.mailbox.uidValidity) : -1;
-        for (const r of items) {
-          if (r.uidvalidity !== uv) {
-            this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
-            continue;
-          }
+        this.db.prepare('DELETE FROM pending WHERE folder = ? AND uidvalidity != ?').run(folder, uv);
+        for (;;) {
+          const first = this.db.prepare('SELECT flag, value FROM pending WHERE folder = ? ORDER BY id LIMIT 1').get(folder) as
+            | { flag: string; value: number }
+            | undefined;
+          if (!first) break;
+          const batch = this.db
+            .prepare('SELECT * FROM pending WHERE folder = ? AND flag = ? AND value = ? ORDER BY id LIMIT 100')
+            .all(folder, first.flag, first.value) as Row[];
+          const uids = batch.map((r) => r.uid).join(',');
+          const done = this.db.prepare(`DELETE FROM pending WHERE id IN (${batch.map((r) => r.id).join(',')})`);
           try {
-            if (r.value) await client.messageFlagsAdd(String(r.uid), [r.flag], { uid: true });
-            else await client.messageFlagsRemove(String(r.uid), [r.flag], { uid: true });
-            this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
+            if (first.value) await client.messageFlagsAdd(uids, [first.flag], { uid: true });
+            else await client.messageFlagsRemove(uids, [first.flag], { uid: true });
+            done.run();
           } catch (e) {
-            this.log(`couldn't set ${r.flag} on ${folder}/${r.uid}: ${(e as Error).message}`);
-            if (r.tries >= 10) this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
-            else this.db.prepare('UPDATE pending SET tries = tries + 1 WHERE id = ?').run(r.id);
+            this.log(`couldn't set ${first.flag} on ${batch.length} messages in ${folder}: ${(e as Error).message}`);
+            if (batch[0].tries >= 10) done.run();
+            else this.db.prepare(`UPDATE pending SET tries = tries + 1 WHERE id IN (${batch.map((r) => r.id).join(',')})`).run();
+            break;
           }
         }
       } finally {

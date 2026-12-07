@@ -4,9 +4,9 @@
 import { Hono } from 'hono';
 import type { DB } from './db.ts';
 import { getMeta } from './db.ts';
-import { ACTIONS, VIEWS, act, counts, emptyView, full, list, markViewRead, parsed, row, thread, type Action } from './mailbox.ts';
+import { ACTIONS, SPAM_REASONS, VIEWS, act, counts, emptyView, full, list, parsed, row, thread, type Action } from './mailbox.ts';
 import { checkToken, listClients, redeem, removeClient } from './clients.ts';
-import { applyFilingRulesWith, applySpamRules, listRules, ruleWhere, trainingSize, type Rule } from './spam.ts';
+import { SPAM_THRESHOLD, applyFilingRulesWith, applySpamRules, listRules, ruleWhere, trainingSize, type Rule } from './spam.ts';
 import { readSource, realAttachments } from './ingest.ts';
 import { remoteImages, renderHtml, withInlineImages } from './render.ts';
 import { smtpSend, type Outgoing, type Sender } from './send.ts';
@@ -77,7 +77,7 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
   // ── Messages ──
   app.get('/api/messages', (c) => {
     const view = c.req.query('view') ?? 'inbox';
-    if (!(VIEWS as readonly string[]).includes(view) && !/^(folder|label):./.test(view)) return c.json({ error: 'no such view' }, 400);
+    if (!(VIEWS as readonly string[]).includes(view) && !/^(folder|label|spam):./.test(view)) return c.json({ error: 'no such view' }, 400);
     try {
       const t = performance.now();
       const res = list(db, { view, q: c.req.query('q'), cursor: c.req.query('cursor'), limit: Number(c.req.query('limit') ?? 50) });
@@ -137,12 +137,6 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     const n = await act(db, ids, body.action as Action, typeof body.label === 'number' ? body.label : undefined);
     if (body.action === 'read' || body.action === 'unread' || body.action === 'star' || body.action === 'unstar') opts.syncer?.wake();
     return c.json({ changed: n, items: ids.map((id) => row(db, id)).filter(Boolean) });
-  });
-
-  app.post('/api/views/:view/read', async (c) => {
-    const n = await markViewRead(db, c.req.param('view'));
-    opts.syncer?.wake();
-    return c.json({ changed: n });
   });
 
   app.post('/api/views/spam/empty', async (c) => c.json({ changed: await emptyView(db, 'spam') }));
@@ -218,6 +212,23 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     db.prepare('DELETE FROM st.rules WHERE id = ?').run(Number(c.req.param('id')));
     applySpamRules(db);
     return c.body(null, 204);
+  });
+
+  /**
+   * The Spam filters page: how many messages each reason hides (or, for never-spam rules, keeps
+   * out of Spam), so you can check nothing important is caught. The lists are /api/messages views.
+   */
+  app.get('/api/spam/summary', (c) => {
+    const count = (where: string, params: (string | number)[] = []) =>
+      (db.prepare(`SELECT COUNT(*) AS n FROM messages m LEFT JOIN folders f ON f.path = m.folder LEFT JOIN st.msg_state s ON s.key = m.key
+        WHERE ${where} AND s.deleted_at IS NULL AND COALESCE(f.special, '') != '\\Trash'`).get(...params) as { n: number }).n;
+    const reasons = Object.fromEntries(Object.entries(SPAM_REASONS).map(([k, w]) => [k, count(w)]));
+    const rules = listRules(db).map((r) => {
+      if (r.action !== 'spam' && r.action !== 'notspam') return { ...r, count: ruleMatches(db, r) };
+      const w = ruleWhere(r);
+      return { ...r, count: count(`s.spam IS NULL AND m.rule_spam = ${r.action === 'spam' ? 1 : 0} AND ${w.sql}`, w.params) };
+    });
+    return c.json({ reasons, rules, filter: { ...trainingSize(db), threshold: SPAM_THRESHOLD } });
   });
 
   // ── Contacts (for the To field) ──

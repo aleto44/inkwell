@@ -40,6 +40,9 @@ backing up.
 - **Your spam filter.** Rules first (always or never spam, by address, domain, subject, text or recipient), then the
   provider's spam folder, then a Bayesian filter that learns from the provider's spam folder, your inbox and, most of all, what
   you mark. "Never spam from this sender" overrides everything.
+- **See what's hidden, and why.** The Spam filters page counts what each reason is hiding (your rules, one by one; the
+  provider's spam folder; the learning filter; what you marked) and what was rescued from the provider's spam folder.
+  Every number opens the messages behind it, and swiping right on one says "Not spam".
 - **Delete without fear.** Deleting, archiving, labels and spam marks only change Inkwell; the provider keeps every
   message. Read and star marks sync both ways, so other apps stay in step.
 - **Private by default.** Remote images are blocked until you ask (they tell senders when and where you opened a message),
@@ -61,6 +64,10 @@ backing up.
   <img src="docs/screenshots/phone-compose.png" width="23%" alt="Compose with contact suggestions">
   &nbsp;
   <img src="docs/screenshots/phone-light.png" width="23%" alt="Light theme">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-filters.png" width="92%" alt="The Spam filters page">
 </p>
 
 <p align="center">

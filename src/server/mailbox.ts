@@ -3,7 +3,7 @@
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import { parseQuery } from './query.ts';
-import { SPAM_THRESHOLD, tokens, train, untrain } from './spam.ts';
+import { SPAM_THRESHOLD, listRules, ruleWhere, tokens, train, untrain } from './spam.ts';
 import { parseMessage, readSource, realAttachments, type Address, type Parsed } from './ingest.ts';
 
 /** Whether a message counts as spam: you, then rules, then the provider's spam folder, then the filter. */
@@ -22,7 +22,29 @@ const NOT_DELETED = `s.deleted_at IS NULL AND COALESCE(f.special, '') != '\\Tras
 
 export const VIEWS = ['inbox', 'starred', 'sent', 'archive', 'spam', 'deleted', 'all', 'anywhere'] as const;
 
-function viewWhere(view: string): { sql: string; params: (string | number)[] } {
+/**
+ * Why a message is hidden as spam, one view each, so you can check nothing important is caught
+ * (the Spam filters page). Each counts only messages for which that reason is the one that applies.
+ */
+export const SPAM_REASONS = {
+  'spam:you': `s.spam = 1`,
+  'spam:rules': `s.spam IS NULL AND m.rule_spam = 1`,
+  'spam:provider': `s.spam IS NULL AND m.rule_spam IS NULL AND f.special = '\\Junk'`,
+  'spam:filter': `s.spam IS NULL AND m.rule_spam IS NULL AND f.special = '\\Inbox' AND m.auto_spam >= ${SPAM_THRESHOLD}`,
+  // Not hidden: mail the provider called spam that you or a rule rescued.
+  'spam:rescued': `f.special = '\\Junk' AND (s.spam = 0 OR (s.spam IS NULL AND m.rule_spam = 0))`,
+} as const;
+
+function viewWhere(view: string, db?: DB): { sql: string; params: (string | number)[] } {
+  if (view in SPAM_REASONS) return { sql: `${SPAM_REASONS[view as keyof typeof SPAM_REASONS]} AND ${NOT_DELETED}`, params: [] };
+  if (view.startsWith('spam:rule:') && db) {
+    const rule = listRules(db).find((r) => r.id === Number(view.slice(10)));
+    if (!rule) return { sql: '0', params: [] };
+    const w = ruleWhere(rule);
+    // A spam rule: what it hides. A never-spam rule: what it keeps out of Spam.
+    const which = rule.action === 'spam' ? 'm.rule_spam = 1' : 'm.rule_spam = 0';
+    return { sql: `s.spam IS NULL AND ${which} AND ${w.sql} AND ${NOT_DELETED}`, params: w.params };
+  }
   switch (view) {
     case 'inbox':
       return { sql: `f.special = '\\Inbox' AND ${NOT_DELETED} AND s.archived_at IS NULL AND ${SPAM_SQL} = 0`, params: [] };
@@ -86,7 +108,7 @@ export function list(db: DB, opts: { view: string; q?: string; cursor?: string |
   if (q?.view) view = q.view;
   const where: string[] = [];
   const params: (string | number)[] = [];
-  const vw = viewWhere(view);
+  const vw = viewWhere(view, db);
   where.push(vw.sql);
   params.push(...vw.params);
   if (q) {
@@ -373,13 +395,6 @@ export async function act(db: DB, ids: number[], action: Action, labelId?: numbe
 }
 
 export { untrain };
-
-/** Mark-as-read for everything in a view (e.g. the inbox). */
-export async function markViewRead(db: DB, view: string): Promise<number> {
-  const w = viewWhere(view);
-  const ids = (db.prepare(`SELECT m.id FROM ${FROM} WHERE ${w.sql} AND m.seen = 0`).all(...w.params) as { id: number }[]).map((r) => r.id);
-  return act(db, ids, 'read');
-}
 
 /** Empties the spam view: everything in it is deleted (here only). */
 export async function emptyView(db: DB, view: 'spam'): Promise<number> {
