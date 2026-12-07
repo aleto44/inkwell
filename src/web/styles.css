@@ -231,6 +231,8 @@ mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 4px; pa
 
 /* Selection bar */
 .selbar { display: flex; align-items: center; gap: 4px; height: 50px; padding: 0 6px; border-radius: 16px; background: var(--ink-soft); border: 1px solid rgba(154, 140, 255, 0.25); animation: pop 0.2s; }
+.topbar.selecting > :not(.selbar) { visibility: hidden; }
+.topbar.selecting .selbar { position: absolute; left: 14px; right: 14px; top: calc(10px + var(--safe-top)); z-index: 1; }
 .selbar .n { font-weight: 650; padding: 0 8px; flex: 1; }
 @keyframes pop { from { transform: scale(0.97); opacity: 0; } }
 

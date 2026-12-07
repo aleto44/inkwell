@@ -101,8 +101,10 @@ export function MailList(p: ListProps) {
   const sel = p.selected.size > 0;
   return (
     <>
-      <div className="topbar">
-        {sel ? (
+      {/* The selection bar sits on top of the usual header instead of replacing it, so the header keeps its
+          height and the list doesn't jump under your finger when a long press starts selecting. */}
+      <div className={`topbar ${sel ? 'selecting' : ''}`}>
+        {sel && (
           <div className="selbar">
             <button className="icon-btn" onClick={p.onClearSelection} aria-label="Clear selection">
               <X size={20} />
@@ -110,7 +112,8 @@ export function MailList(p: ListProps) {
             <span className="n">{p.selected.size} selected</span>
             <SelectionActions view={p.view} ids={[...p.selected]} onAct={p.onAct} />
           </div>
-        ) : (
+        )}
+        {
           <>
             {!p.searching && (
               <div className="topbar-row">
@@ -184,7 +187,7 @@ export function MailList(p: ListProps) {
               </div>
             )}
           </>
-        )}
+        }
       </div>
       {p.searching && p.query.trim() && p.stats && (
         <div className="search-stats">
@@ -303,6 +306,9 @@ function Empty({ view, searching }: { view: string; searching: boolean }) {
   );
 }
 
+let lastTouch = 0;
+const touchedLately = () => Date.now() - lastTouch < 1500;
+
 /** One message in the list. Swipe right to archive, left to delete (touch or mouse drag). */
 function Row(props: {
   item: Item;
@@ -405,14 +411,15 @@ function Row(props: {
       <div
         className={`row ${it.seen ? '' : 'unread'} ${props.active ? 'active' : ''} ${props.selected ? 'selected' : ''} ${phase === 'swiping' ? 'swiping' : phase === 'settle' ? 'settle' : ''}`}
         style={{ transform: dx ? `translateX(${dx}px)` : undefined }}
-        onTouchStart={(e) => down(e.touches[0].clientX, e.touches[0].clientY)}
+        onTouchStart={(e) => ((lastTouch = Date.now()), down(e.touches[0].clientX, e.touches[0].clientY))}
         onTouchMove={(e) => move(e.touches[0].clientX, e.touches[0].clientY)}
-        onTouchEnd={up}
+        onTouchEnd={() => ((lastTouch = Date.now()), up())}
         onTouchCancel={up}
-        onMouseDown={(e) => e.button === 0 && down(e.clientX, e.clientY)}
-        onMouseMove={(e) => start.current && move(e.clientX, e.clientY)}
-        onMouseUp={up}
-        onMouseLeave={() => start.current && up()}
+        // Browsers follow a touch with made-up mouse events; those would restart the press and undo a long-press select.
+        onMouseDown={(e) => e.button === 0 && !touchedLately() && down(e.clientX, e.clientY)}
+        onMouseMove={(e) => start.current && !touchedLately() && move(e.clientX, e.clientY)}
+        onMouseUp={() => !touchedLately() && up()}
+        onMouseLeave={() => start.current && !touchedLately() && up()}
         onClick={() => {
           if (moved.current) return;
           if (props.selecting) props.onToggle(it.id);
@@ -420,6 +427,9 @@ function Row(props: {
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          // Phones fire this on a long press too, which the timer above already handled (and by then
+          // the finger may be over another row); only a mouse right-click selects here.
+          if (touchedLately()) return;
           props.onToggle(it.id);
         }}
       >
