@@ -7,6 +7,8 @@
 //   backup PATH                        consistent copy of state.db (what backups take)
 //   search QUERY                       search from the command line (and time it)
 //   stats                              what's stored
+//   import PATH [--dry-run]            import an mbox file, a folder of .eml files, or a folder of those
+//                                      (Yahoo's data download: mail older than what its IMAP shows)
 //   demo                               fill an empty data folder with made-up mail (screenshots, development)
 
 import { mkdirSync } from 'node:fs';
@@ -32,6 +34,7 @@ const { positionals, values } = parseArgs({
     'no-sync': { type: 'boolean', default: false },
     'imap-port': { type: 'string' },
     insecure: { type: 'boolean', default: false },
+    'dry-run': { type: 'boolean', default: false },
   },
 });
 
@@ -140,6 +143,14 @@ switch (command) {
     if (err) console.log(`last error: ${err}`);
     break;
   }
+  case 'import': {
+    if (!args[0]) fail('usage: import PATH [--dry-run]   (an .mbox file, .eml files, or a folder of them)');
+    const d = db();
+    const self = (await import('./sync.ts')).readAccount(values.account!)?.address ?? '';
+    const r = await (await import('./importer.ts')).importPath(d, args[0], { self, dryRun: values['dry-run'] });
+    console.log(`${values['dry-run'] ? 'dry run: ' : ''}${r.read.toLocaleString()} messages read, ${r.added.toLocaleString()} ${values['dry-run'] ? 'would be added' : 'added'}, ${r.skipped.toLocaleString()} already here${r.failed ? `, ${r.failed} unreadable` : ''}`);
+    break;
+  }
   case 'demo': {
     const d = db();
     if ((d.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number }).n > 0) fail('this data folder already has mail; demo needs an empty one');
@@ -148,5 +159,5 @@ switch (command) {
     break;
   }
   default:
-    fail('commands: serve, pairing-code, add-client NAME, clients, remove-client ID|NAME, backup PATH, search QUERY, stats, demo');
+    fail('commands: serve, pairing-code, add-client NAME, clients, remove-client ID|NAME, backup PATH, search QUERY, stats, import PATH, demo');
 }

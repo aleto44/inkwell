@@ -59,6 +59,21 @@ export interface SyncStatus {
   progress: { done: number; total: number; folder: string | null } | null;
 }
 
+/**
+ * Yahoo's IMAP shows only the newest 10,000 messages of a folder. When a folder is that full, a
+ * message older than the oldest one shown has slid out of view, not been deleted: keep it.
+ */
+export const IMAP_WINDOW = 10_000;
+
+/** Messages we have that the provider no longer shows and that weren't just pushed out of its window. */
+export function goneUids(local: Iterable<number>, serverUids: number[], window = IMAP_WINDOW): number[] {
+  const server = new Set(serverUids);
+  let min = Infinity;
+  for (const u of serverUids) if (u < min) min = u;
+  const full = serverUids.length >= window;
+  return [...local].filter((u) => !server.has(u) && !(full && u < min));
+}
+
 const BATCH_LIMIT = 400;
 const FETCH_CHUNK = 25;
 const FULL_ROUND_MS = 10 * 60_000;
@@ -244,7 +259,7 @@ export class Syncer {
     const list = (await client.list()).filter((f) => !f.flags.has('\\Noselect') && !f.flags.has('\\NonExistent'));
     const special = (f: ListResponse) => (f.path.toUpperCase() === 'INBOX' ? '\\Inbox' : (f.specialUse ?? null));
     tx(this.db, () => {
-      this.db.exec('UPDATE folders SET seen_on_server = 0');
+      this.db.exec("UPDATE folders SET seen_on_server = 0 WHERE path NOT LIKE 'import:%'");
       for (const f of list) {
         this.db
           .prepare(
@@ -322,8 +337,7 @@ export class Syncer {
       const local = new Set(
         (this.db.prepare('SELECT uid FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
       );
-      const server = new Set(serverUids);
-      const gone = [...local].filter((u) => !server.has(u));
+      const gone = goneUids(local, serverUids);
       if (gone.length) {
         tx(this.db, () => {
           for (const uid of gone) this.removeWhere('folder = ? AND uidvalidity = ? AND uid = ?', [path, uidvalidity, uid]);
@@ -369,7 +383,11 @@ export class Syncer {
               answered: m.flags.has('\\Answered'),
               size: m.size,
             }, { self: acct.address, contacts: stored?.special !== '\\Junk' });
-            if (id != null) ruleVerdict(this.db, id);
+            if (id != null) {
+              ruleVerdict(this.db, id);
+              const key = (this.db.prepare('SELECT key FROM messages WHERE id = ?').get(id) as { key: string }).key;
+              this.removeWhere("key = ? AND folder LIKE 'import:%'", [key]);
+            }
             return id;
           });
           if (id == null) continue;

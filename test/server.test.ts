@@ -151,3 +151,40 @@ test('demo data has no real-looking addresses', async () => {
   for (const a of addrs) assert.match(a, /\.(example|example\.com|example\.net|example\.org)$|@example\.(com|net|org)$/, a);
   void DatabaseSync;
 });
+
+test("Yahoo's 10,000-message window: mail that slides out of view is kept", async () => {
+  const { goneUids } = await import('../src/server/sync.ts');
+  const server = Array.from({ length: 5 }, (_, i) => 101 + i); // 101..105 shown
+  // A full window: 100 slid out (kept); 103 vanished inside the window (really gone).
+  assert.deepEqual(goneUids([100, 101, 102, 103], server.filter((u) => u !== 103), 4), [103]);
+  // Not full: anything missing is gone.
+  assert.deepEqual(goneUids([100, 101], [101], 10), [100]);
+});
+
+test('import: mbox files, folders, duplicates', async () => {
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { importPath, folderFor } = await import('../src/server/importer.ts');
+  const db = fresh();
+  folders(db);
+  await add(db, 'INBOX', { id: 'dup@x', subject: 'Already synced', body: 'over IMAP' });
+  const dir = mkdtempSync(join(tmpdir(), 'inkwell-mbox-'));
+  mkdirSync(join(dir, 'export'));
+  const msg = (id: string, subject: string, body: string, status = '') =>
+    `From sender@example.org Tue Mar  3 10:00:00 2015\nFrom: Old <old@example.org>\nTo: me@example.com\nSubject: ${subject}\nMessage-ID: <${id}>\nDate: Tue, 3 Mar 2015 10:00:00 +0000\n${status}\n${body}\n\n`;
+  writeFileSync(join(dir, 'export', 'Inbox.mbox'), msg('old1@x', 'From 2015', 'a line\n>From the start of a line', 'Status: RO\n') + msg('dup@x', 'Already synced', 'over IMAP') + msg('old2@x', 'Unread one', 'hello'));
+  writeFileSync(join(dir, 'export', 'Old Projects.mbox'), msg('old3@x', 'Project notes', 'kayak plans'));
+  const r = await importPath(db, join(dir, 'export'), { self: 'me@example.com', log: () => {} });
+  assert.deepEqual(r, { read: 4, added: 3, skipped: 1, failed: 0 });
+  assert.equal(folderFor('Sent Items.mbox').special, '\\Sent');
+  const inbox = list(db, { view: 'inbox', limit: 50 }).items;
+  assert.equal(inbox.length, 3, 'imported inbox mail shows in the inbox');
+  const old1 = inbox.find((i) => i.subject === 'From 2015')!;
+  assert.equal(old1.seen, true, 'Status: R means read');
+  assert.equal(inbox.find((i) => i.subject === 'Unread one')!.seen, false);
+  const full = await (await import('../src/server/mailbox.ts')).full(db, old1.id);
+  assert.match(full!.text, /^From the start of a line/m, '>From is unescaped');
+  assert.equal(list(db, { view: 'folder:import:Old Projects' }).items.length, 1);
+  assert.equal(list(db, { view: 'all', q: 'kayak' }).items.length, 1);
+  // Importing again adds nothing.
+  assert.equal((await importPath(db, join(dir, 'export'), { self: 'me@example.com', log: () => {} })).added, 0);
+});

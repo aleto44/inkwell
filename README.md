@@ -102,6 +102,12 @@ docker exec inkwell inkwell pairing-code           # enter it in the app
 Then put HTTPS in front of port 8785 (`tailscale serve --bg --https=6443 http://127.0.0.1:8785` with Tailscale;
 service workers and notifications need HTTPS) and open it on your phone. "Add to home screen" installs it.
 
+**Older mail (Yahoo):** Yahoo's IMAP shows only the newest 10,000 messages of each folder. Inkwell keeps everything
+it has seen (mail that slides out of that window isn't treated as deleted), and older mail comes in once from Yahoo's
+data download (Yahoo Privacy Dashboard > Download and view your data > Mail): unzip it where the container can see it
+and run `inkwell import /data/import/<folder>` (mbox files or `.eml` files; `--dry-run` first counts). Messages already
+here are skipped, so importing twice is safe.
+
 **App passwords:** Yahoo: Account info > Account security > Generate app password. Gmail: turn on 2-step verification,
 then myaccount.google.com/apppasswords. iCloud: appleid.apple.com > App-Specific Passwords.
 
@@ -112,6 +118,7 @@ inkwell pairing-code          # pair a device (one use, 15 minutes)
 inkwell clients               # paired devices; remove-client ID|NAME to unpair one
 inkwell stats                 # what's stored, per folder, and the last error
 inkwell search "from:amazon year:2019"
+inkwell import PATH           # mbox / .eml files (a provider's data download); --dry-run to count first
 inkwell backup PATH           # consistent copy of state.db while it runs (what to back up)
 inkwell demo                  # fill an empty data folder with made-up mail (the screenshots)
 ```
@@ -135,7 +142,7 @@ node test/integration/imap.ts  # end to end against a throwaway Dovecot (instruc
 ```
 
 - `src/server/`: `db.ts` (the two databases), `ingest.ts` (parsing, search entries, contacts), `sync.ts` (IMAP),
-  `mailbox.ts` (views, conversations, actions), `query.ts` (search syntax), `spam.ts` (rules and the filter),
+  `mailbox.ts` (views, conversations, actions), `importer.ts` (mbox and .eml imports), `query.ts` (search syntax), `spam.ts` (rules and the filter),
   `render.ts` (safe HTML), `send.ts` (SMTP), `push.ts` (notifications), `app.ts` (HTTP API), `main.ts` (command line).
 - `src/web/`: the app (React, no UI framework). `styles.css` is the whole design.
 - TypeScript runs directly on Node 24 (type stripping): write only erasable TypeScript (no `enum`, no `namespace`).
