@@ -20,6 +20,8 @@ export interface ListProps {
   searching: boolean;
   stats: { ms?: number; total?: number } | null;
   me: string | null;
+  /** In "All accounts": a short name per account id, to tag each message. */
+  accountTags?: Record<string, string> | null;
   onQuery: (q: string) => void;
   onSearching: (on: boolean) => void;
   onOpen: (item: Item) => void;
@@ -206,6 +208,7 @@ export function MailList(p: ListProps) {
                   key={it.id}
                   item={it}
                   me={p.me}
+                  accountTag={p.accountTags?.[it.account] ?? null}
                   view={p.view}
                   active={p.activeId === it.id}
                   selected={p.selected.has(it.id)}
@@ -304,6 +307,7 @@ function Empty({ view, searching }: { view: string; searching: boolean }) {
 function Row(props: {
   item: Item;
   me: string | null;
+  accountTag: string | null;
   view: string;
   active: boolean;
   selected: boolean;
@@ -437,6 +441,7 @@ function Row(props: {
           <div className="row-subject">{it.hit?.subject ? <Marked text={it.hit.subject} /> : it.subject || '(no subject)'}</div>
           <div className="row-snippet">{it.hit?.body ? <Marked text={it.hit.body} /> : it.snippet}</div>
           <div className="row-meta">
+            {props.accountTag && <span className="pill acct">{props.accountTag}</span>}
             {it.spam && !isSpamView(props.view) && <span className="pill spam">Spam</span>}
             {it.attachments > 0 && (
               <span className="pill file">

@@ -90,6 +90,10 @@ export function App() {
 function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void }) {
   const wide = useMedia('(min-width: 1000px)');
   const [status, setStatus] = useState<Status | null>(null);
+  // Which account the views show: an account id, or 'all'. Remembered per device.
+  const [account, setAccountState] = useState(() => localStorage.getItem('inkwell.account') || 'main');
+  const accountRef = useRef(account);
+  accountRef.current = account;
   const [screen, setScreen] = useState<'mail' | 'settings' | 'filters'>(() =>
     location.pathname === '/settings' ? 'settings' : location.pathname === '/filters' ? 'filters' : 'mail',
   );
@@ -121,7 +125,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const reqId = useRef(0);
-  const me = status?.sync.address ?? null;
+  const me = (account !== 'all' ? status?.accounts.find((a) => a.id === account)?.address : null) ?? status?.sync.address ?? null;
 
   const effView = searching && query.trim() ? 'all' : view;
   const effQuery = searching ? query : '';
@@ -132,7 +136,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     setTimeout(() => setToast((t) => (t?.id === id ? null : t)), undo ? 6000 : 3200);
   }, []);
 
-  const refreshStatus = useCallback(() => getStatus().then(setStatus).catch(() => {}), []);
+  const refreshStatus = useCallback(() => getStatus(accountRef.current).then(setStatus).catch(() => {}), []);
   const loadDrafts = useCallback(() => api<Draft[]>('/api/drafts').then(setDrafts).catch(() => {}), []);
 
   // ── Loading the list ──
@@ -141,7 +145,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       const my = ++reqId.current;
       if (mode !== 'refresh') setLoading(true);
       try {
-        const page = await listMessages(effView, effQuery.trim(), mode === 'more' ? cursor : null);
+        const page = await listMessages(effView, effQuery.trim(), mode === 'more' ? cursor : null, account);
         if (my !== reqId.current) return;
         if (mode === 'more') setItems((old) => [...old, ...page.items.filter((n) => !old.some((o) => o.id === n.id))]);
         else if (mode === 'refresh') {
@@ -153,21 +157,21 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
         } else setItems(page.items);
         if (mode !== 'refresh' || !cursor) setCursor(page.cursor);
         setStats({ ms: page.ms, total: page.total });
-        if (effView === 'inbox' && !effQuery && mode !== 'more') localStorage.setItem('inkwell.inbox', JSON.stringify(page.items.slice(0, 30)));
+        if (effView === 'inbox' && !effQuery && mode !== 'more' && account === 'main') localStorage.setItem('inkwell.inbox', JSON.stringify(page.items.slice(0, 30)));
       } catch {
         /* offline: keep what we have */
       } finally {
         if (my === reqId.current) setLoading(false);
       }
     },
-    [effView, effQuery, cursor],
+    [effView, effQuery, cursor, account],
   );
 
   useEffect(() => {
     const t = setTimeout(() => load('reset'), effQuery ? 110 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effView, effQuery]);
+  }, [effView, effQuery, account]);
 
   // Status every few seconds; new mail refreshes the list.
   const lastSeen = useRef('');
@@ -176,7 +180,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     loadDrafts();
     const tick = () => {
       if (document.hidden) return;
-      getStatus()
+      getStatus(accountRef.current)
         .then((s) => {
           setStatus(s);
           const sig = `${s.sync.lastRound}:${s.counts.total}:${s.counts.inbox}`;
@@ -226,6 +230,24 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       setTimeout(() => (setOpenId(null), setLeaving(false)), 230);
     }
   };
+
+  const switchAccount = (id: string) => {
+    localStorage.setItem('inkwell.account', id);
+    setAccountState(id);
+    accountRef.current = id;
+    setItems([]);
+    refreshStatus();
+    goView(view.startsWith('folder:') ? 'inbox' : view);
+  };
+
+  // An account that's gone (or a single account) falls back to the main one.
+  useEffect(() => {
+    if (!status) return;
+    if (account !== 'all' && !status.accounts.some((a) => a.id === account)) switchAccount('main');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
+
+  const fromAccount = (id?: string) => id ?? (account === 'all' ? 'main' : account);
 
   const goView = (v: string, title: string | null = null) => {
     setScreen('mail');
@@ -295,14 +317,14 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     const refs = [m.refs, m.messageId].filter(Boolean).join(' ');
     if (mode === 'forward') {
       const head = `\n\n---------- Forwarded message ----------\nFrom: ${displayName(m.from)} <${m.from.addr}>\nDate: ${longTime(m.date)}\nSubject: ${m.subject}\nTo: ${m.to.map((a) => a.addr).join(', ')}\n\n`;
-      setCompose({ id: uid(), to: [], cc: [], bcc: [], subject: prefixed('Fwd', m.subject), text: head + m.text, forwardId: m.id, forwardFiles: m.files });
+      setCompose({ id: uid(), account: fromAccount(m.account), to: [], cc: [], bcc: [], subject: prefixed('Fwd', m.subject), text: head + m.text, forwardId: m.id, forwardFiles: m.files });
       return;
     }
     const replyTo = m.replyTo ? { name: '', addr: m.replyTo } : m.from;
     const sentByMe = me && m.from.addr === me;
     const to = sentByMe ? m.to : [replyTo];
     const cc = mode === 'all' ? replyAllList(m, me).filter((a) => !to.some((t) => t.addr === a.addr)) : [];
-    setCompose({ id: uid(), to, cc, bcc: [], subject: prefixed('Re', m.subject), text: quote(m), inReplyTo: m.messageId, references: refs, replyToId: m.id });
+    setCompose({ id: uid(), account: fromAccount(m.account), to, cc, bcc: [], subject: prefixed('Re', m.subject), text: quote(m), inReplyTo: m.messageId, references: refs, replyToId: m.id });
   };
 
   // Keyboard shortcuts (with a keyboard).
@@ -323,7 +345,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
         case '!': return act(id, 'spam');
         case 's': { const it = items.find((i) => i.id === openId); return it && act(id, it.flagged ? 'unstar' : 'star'); }
         case 'u': return openId != null ? closeReader() : undefined;
-        case 'c': e.preventDefault(); return setCompose({ id: uid(), to: [], cc: [], bcc: [], subject: '', text: '' });
+        case 'c': e.preventDefault(); return setCompose({ id: uid(), account: fromAccount(), to: [], cc: [], bcc: [], subject: '', text: '' });
         case 'l': return id.length ? setLabelFor(id) : undefined;
         case 'Escape': return selected.size ? setSelected(new Set()) : openId != null ? closeReader() : undefined;
       }
@@ -334,13 +356,15 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
 
   const title = useMemo(() => customTitle ?? viewTitle(view, status?.labels ?? [], status?.folders ?? []), [view, status, customTitle]);
   const subtitle = (() => {
-    const s = status?.sync;
+    const sel = account === 'all' ? null : status?.accounts.find((x) => x.id === account);
+    const s = sel ? { state: sel.state, progress: sel.progress, address: sel.address } : status?.sync;
     if (!s) return '';
+    const who = (status?.accounts.length ?? 0) > 1 ? (account === 'all' ? 'All accounts' : (sel?.address ?? '')) : '';
     if (s.state === 'no-account') return 'No mail account set up yet';
     if (view === 'spam:rescued') return "Yahoo called these spam; they're in your inbox";
     if (view.startsWith('spam:')) return 'Hidden as spam. "Not spam" brings one back.';
     if (s.progress && s.progress.total) return `Downloading your mail · ${Math.round((s.progress.done / s.progress.total) * 100)}%`;
-    if (view === 'inbox') return status!.counts.inbox ? `${status!.counts.inbox.toLocaleString()} unread` : 'All caught up';
+    if (view === 'inbox') return (status!.counts.inbox ? `${status!.counts.inbox.toLocaleString()} unread` : 'All caught up') + (who ? ` · ${who}` : '');
     return s.address ?? '';
   })();
 
@@ -350,8 +374,10 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       view={view}
       screen={screen}
       drafts={drafts.length}
+      account={account}
+      onAccount={(id) => (setDrawer(false), switchAccount(id))}
       onView={goView}
-      onCompose={() => (setDrawer(false), setCompose({ id: uid(), to: [], cc: [], bcc: [], subject: '', text: '' }))}
+      onCompose={() => (setDrawer(false), setCompose({ id: uid(), account: fromAccount(), to: [], cc: [], bcc: [], subject: '', text: '' }))}
       onDrafts={() => (setDrawer(false), setDraftsOpen(true))}
       onFilters={() => {
         setDrawer(false);
@@ -417,6 +443,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
                 searching={searching}
                 stats={stats}
                 me={me}
+                accountTags={account === 'all' && (status?.accounts.length ?? 0) > 1 ? Object.fromEntries((status?.accounts ?? []).map((a) => [a.id, a.address?.split('@')[0] ?? a.id])) : null}
                 onQuery={setQuery}
                 onSearching={setSearching}
                 onOpen={openItem}
@@ -430,7 +457,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
                 onAct={act}
                 onMore={() => load('more')}
                 onMenu={() => setDrawer(true)}
-                onCompose={() => setCompose({ id: uid(), to: [], cc: [], bcc: [], subject: '', text: '' })}
+                onCompose={() => setCompose({ id: uid(), account: fromAccount(), to: [], cc: [], bcc: [], subject: '', text: '' })}
                 headerExtra={
                   <>
                     {view === 'spam' && items.length > 0 && (
@@ -500,6 +527,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       {compose && (
         <Compose
           draft={compose}
+          accounts={(status?.accounts ?? []).filter((a) => a.address)}
           onError={(m) => showToast(m)}
           onClose={(r) => {
             setCompose(null);

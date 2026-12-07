@@ -186,7 +186,24 @@ export function openDb(dir: string): DB {
   db.exec('PRAGMA st.journal_mode = WAL; PRAGMA st.synchronous = NORMAL;');
   db.exec(MAIL_SCHEMA);
   db.exec(STATE_SCHEMA);
+  migrate(db);
   return db;
+}
+
+/**
+ * Upgrades databases made by earlier versions. Each step is safe to run again.
+ * - Several accounts (2026-12-07): folders and messages name their account ('main' for the first
+ *   one, whose folders keep their plain paths). Other accounts' folders are stored as
+ *   `<account>:<path>` so paths stay unique; `imap_path` is the folder's name at the provider.
+ */
+function migrate(db: DB): void {
+  const cols = (t: string) => new Set((db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+  const f = cols('folders');
+  if (!f.has('account')) db.exec("ALTER TABLE folders ADD COLUMN account TEXT NOT NULL DEFAULT 'main'");
+  if (!f.has('imap_path')) db.exec('ALTER TABLE folders ADD COLUMN imap_path TEXT');
+  db.exec('UPDATE folders SET imap_path = path WHERE imap_path IS NULL');
+  if (!cols('messages').has('account')) db.exec("ALTER TABLE messages ADD COLUMN account TEXT NOT NULL DEFAULT 'main'");
+  db.exec('CREATE INDEX IF NOT EXISTS messages_account_date ON messages (account, date DESC)');
 }
 
 export function tx<T>(db: DB, fn: () => T): T {

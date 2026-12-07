@@ -43,6 +43,9 @@ backing up.
 - **See what's hidden, and why.** The Spam filters page counts what each reason is hiding (your rules, one by one; the
   provider's spam folder; the learning filter; what you marked) and what was rescued from the provider's spam folder.
   Every number opens the messages behind it, and swiping right on one says "Not spam".
+- **Several accounts.** Switch between them in the menu, or see every inbox together. Each can keep everything or
+  only the last N days (handy for an address that only gets deals and newsletters), sync every folder or just the
+  standard ones, and notify or not. Replies go out from the account the message came to.
 - **Delete without fear.** Deleting, archiving, labels and spam marks only change Inkwell; the provider keeps every
   message. Read and star marks sync both ways, so other apps stay in step.
 - **Private by default.** Remote images are blocked until you ask (they tell senders when and where you opened a message),
@@ -64,6 +67,10 @@ backing up.
   <img src="docs/screenshots/phone-compose.png" width="23%" alt="Compose with contact suggestions">
   &nbsp;
   <img src="docs/screenshots/phone-light.png" width="23%" alt="Light theme">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-accounts.png" width="92%" alt="Several accounts, every inbox together">
 </p>
 
 <p align="center">
@@ -115,6 +122,10 @@ data download (Yahoo Privacy Dashboard > Download and view your data > Mail): un
 and run `inkwell import /data/import/<folder>` (mbox files or `.eml` files; `--dry-run` first counts). Messages already
 here are skipped, so importing twice is safe.
 
+**More accounts:** `inkwell-mail-login --account gmail` (any short name) adds another. It starts with the last 30
+days, the standard folders and no notifications; change that in Settings. `inkwell remove-account gmail` clears its
+copy (delete `secrets/accounts/gmail.env` too).
+
 **App passwords:** Yahoo: Account info > Account security > Generate app password. Gmail: turn on 2-step verification,
 then myaccount.google.com/apppasswords. iCloud: appleid.apple.com > App-Specific Passwords.
 
@@ -145,10 +156,11 @@ your choices come back from `state.db`. [docs/deployment.md](docs/deployment.md)
 ```
 npm run typecheck
 npm test                       # unit tests (node:test)
-node test/integration/imap.ts  # end to end against a throwaway Dovecot (instructions in the file)
+node test/integration/imap.ts      # end to end against a throwaway Dovecot (instructions in the file)
+node test/integration/accounts.ts  # two accounts, keep-the-last-N-days
 ```
 
-- `src/server/`: `db.ts` (the two databases), `ingest.ts` (parsing, search entries, contacts), `sync.ts` (IMAP),
+- `src/server/`: `db.ts` (the two databases), `accounts.ts` (one sync per account), `ingest.ts` (parsing, search entries, contacts), `sync.ts` (IMAP),
   `mailbox.ts` (views, conversations, actions), `importer.ts` (mbox and .eml imports), `query.ts` (search syntax), `spam.ts` (rules and the filter),
   `render.ts` (safe HTML), `send.ts` (SMTP), `push.ts` (notifications), `app.ts` (HTTP API), `main.ts` (command line).
 - `src/web/`: the app (React, no UI framework). `styles.css` is the whole design.

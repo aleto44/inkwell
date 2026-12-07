@@ -12,7 +12,7 @@
 import { ImapFlow, type ListResponse } from 'imapflow';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import type { DB } from './db.ts';
-import { getMeta, setMeta, tx } from './db.ts';
+import { getMeta, getSetting, setMeta, tx } from './db.ts';
 import { parseMessage, readSource, storeMessage } from './ingest.ts';
 import { applyFilingRules, rebuildSeed, ruleVerdict, score, tokens, SPAM_THRESHOLD } from './spam.ts';
 import { SPAM_SQL } from './mailbox.ts';
@@ -80,10 +80,32 @@ const FULL_ROUND_MS = 10 * 60_000;
 const IDLE_MS = 4 * 60_000;
 const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
 
+/** Per-account choices, kept in state.db (`settings` key `account:<id>`), changed in the app. */
+export interface AccountSettings {
+  /** Only keep mail from the last N days (older mail isn't downloaded, and leaves as it ages). null = everything. */
+  keepDays: number | null;
+  /** New-mail notifications for this account. */
+  notify: boolean;
+  /** 'all' folders, or only the standard ones (inbox, sent, spam, trash, drafts, archive). */
+  folders: 'all' | 'standard';
+}
+
+export function accountSettings(db: DB, id: string): AccountSettings {
+  const main = id === 'main';
+  const defaults: AccountSettings = main ? { keepDays: null, notify: true, folders: 'all' } : { keepDays: 30, notify: false, folders: 'standard' };
+  return { ...defaults, ...(getSetting<Partial<AccountSettings>>(db, `account:${id}`) ?? {}) };
+}
+
+/** Folders that only repeat mail from other folders (Gmail's All Mail, Starred, Important). */
+const SKIP_SPECIAL = new Set(['\\All', '\\Flagged', '\\Important']);
+const STANDARD = new Set(['\\Inbox', '\\Sent', '\\Junk', '\\Trash', '\\Drafts', '\\Archive']);
+
 export interface SyncerOptions {
+  /** 'main' for the first account; others are named by their file in secrets/accounts/. */
+  accountId?: string;
   accountFile: string;
   /** Called with ids of messages that just arrived in the inbox (after the first download). */
-  onNewMail?: (ids: number[]) => void;
+  onNewMail?: (ids: number[], accountId: string) => void;
   log?: (msg: string) => void;
   /** Where to write the sync state for monitoring (server-watch reads it). */
   statusFile?: string;
@@ -103,11 +125,28 @@ export class Syncer {
   /** The inbox as the last round left it, to notice mail that came in since. */
   private inboxSeen = '';
   private log: (msg: string) => void;
+  readonly id: string;
 
   constructor(db: DB, opts: SyncerOptions) {
     this.db = db;
     this.opts = opts;
-    this.log = opts.log ?? ((m) => console.log(`[sync] ${m}`));
+    this.id = opts.accountId ?? 'main';
+    const tag = this.id === 'main' ? 'sync' : `sync ${this.id}`;
+    this.log = opts.log ?? ((m) => console.log(`[${tag}] ${m}`));
+  }
+
+  /** A folder's path here: the provider's for the main account, `<account>:<path>` for others. */
+  private local(imapPath: string): string {
+    return this.id === 'main' ? imapPath : `${this.id}:${imapPath}`;
+  }
+
+  /** Meta keys of this account (the main one keeps the unprefixed keys it always had). */
+  private mk(name: string): string {
+    return this.id === 'main' ? name : `${this.id}:${name}`;
+  }
+
+  settings(): AccountSettings {
+    return accountSettings(this.db, this.id);
   }
 
   account(): Account | null {
@@ -170,7 +209,7 @@ export class Syncer {
           : ((e as { responseText?: string }).responseText ?? (e as Error).message);
         this.log(`error: ${msg}`);
         this.status = { ...this.status, state: 'error', error: msg, progress: null };
-        setMeta(this.db, 'last_error', JSON.stringify({ at: Date.now(), message: msg }));
+        setMeta(this.db, this.mk('last_error'), JSON.stringify({ at: Date.now(), message: msg }));
         this.writeStatus();
         await this.sleep(backoff);
         backoff = Math.min(backoff * 2, 5 * 60_000);
@@ -221,10 +260,10 @@ export class Syncer {
       const more = await this.round(client, acct, full);
       if (full) this.lastFull = Date.now();
       this.status = { ...this.status, state: 'idle', lastRound: Date.now(), progress: null, error: null };
-      setMeta(this.db, 'last_round', String(Date.now()));
+      setMeta(this.db, this.mk('last_round'), String(Date.now()));
       this.writeStatus();
       if (more) continue;
-      await this.maintainFilter();
+      if (this.id === 'main') await this.maintainFilter();
       await this.idle(client);
     }
   }
@@ -256,20 +295,27 @@ export class Syncer {
   }
 
   private async folders(client: ImapFlow): Promise<ListResponse[]> {
-    const list = (await client.list()).filter((f) => !f.flags.has('\\Noselect') && !f.flags.has('\\NonExistent'));
     const special = (f: ListResponse) => (f.path.toUpperCase() === 'INBOX' ? '\\Inbox' : (f.specialUse ?? null));
+    const standardOnly = this.settings().folders === 'standard';
+    const list = (await client.list()).filter((f) => {
+      if (f.flags.has('\\Noselect') || f.flags.has('\\NonExistent')) return false;
+      const sp = special(f);
+      if (sp && SKIP_SPECIAL.has(sp)) return false;
+      if (/^\[Gmail\]\/(Important|Starred|All Mail)$/i.test(f.path)) return false;
+      return !standardOnly || (sp != null && STANDARD.has(sp));
+    });
     tx(this.db, () => {
-      this.db.exec("UPDATE folders SET seen_on_server = 0 WHERE path NOT LIKE 'import:%'");
+      this.db.prepare("UPDATE folders SET seen_on_server = 0 WHERE account = ? AND path NOT LIKE 'import:%'").run(this.id);
       for (const f of list) {
         this.db
           .prepare(
-            `INSERT INTO folders (path, name, special, seen_on_server) VALUES (?, ?, ?, 1)
+            `INSERT INTO folders (path, account, imap_path, name, special, seen_on_server) VALUES (?, ?, ?, ?, ?, 1)
              ON CONFLICT (path) DO UPDATE SET name = excluded.name, special = excluded.special, seen_on_server = 1`,
           )
-          .run(f.path, f.path.toUpperCase() === 'INBOX' ? 'Inbox' : f.name, special(f));
+          .run(this.local(f.path), this.id, f.path, f.path.toUpperCase() === 'INBOX' ? 'Inbox' : f.name, special(f));
       }
-      // A folder that's gone at the provider: its messages go too.
-      const gone = this.db.prepare('SELECT path FROM folders WHERE seen_on_server = 0').all() as { path: string }[];
+      // A folder that's gone at the provider (or no longer synced): its messages go too.
+      const gone = this.db.prepare('SELECT path FROM folders WHERE account = ? AND seen_on_server = 0').all(this.id) as { path: string }[];
       for (const g of gone) {
         this.removeWhere('folder = ?', [g.path]);
         this.db.prepare('DELETE FROM folders WHERE path = ?').run(g.path);
@@ -304,8 +350,8 @@ export class Syncer {
       missingBy.set(f.path, r.remaining);
       if (r.remaining > 0) more = true;
     }
-    if (!more && getMeta(this.db, 'first_download_done') !== '1') {
-      setMeta(this.db, 'first_download_done', '1');
+    if (!more && getMeta(this.db, this.mk('first_download_done')) !== '1') {
+      setMeta(this.db, this.mk('first_download_done'), '1');
       this.log('first download finished');
     }
     return more;
@@ -318,7 +364,10 @@ export class Syncer {
     refreshFlags: boolean,
     progress: (done: number, missing: number) => void,
   ): Promise<{ added: number; remaining: number }> {
-    const lock = await client.getMailboxLock(path, { readOnly: false });
+    const imapPath = path;
+    path = this.local(imapPath);
+    const keepDays = this.settings().keepDays;
+    const lock = await client.getMailboxLock(imapPath, { readOnly: false });
     try {
       const mb = client.mailbox;
       if (!mb) return { added: 0, remaining: 0 };
@@ -333,22 +382,25 @@ export class Syncer {
       }
       const isInbox = stored?.special === '\\Inbox';
       if (isInbox) this.inboxSeen = `${mb.uidNext}:${mb.exists}`;
-      const serverUids = mb.exists ? ((await client.search({ all: true }, { uid: true })) || []) : [];
+      // With "keep the last N days", only those are asked for; older ones here leave below.
+      const since = keepDays ? new Date(Date.now() - keepDays * 86_400_000) : null;
+      const serverUids = mb.exists ? ((await client.search(since ? { since } : { all: true }, { uid: true })) || []) : [];
       const local = new Set(
         (this.db.prepare('SELECT uid FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
       );
-      const gone = goneUids(local, serverUids);
+      const gone = goneUids(local, serverUids, since ? Infinity : IMAP_WINDOW);
       if (gone.length) {
         tx(this.db, () => {
           for (const uid of gone) this.removeWhere('folder = ? AND uidvalidity = ? AND uid = ?', [path, uidvalidity, uid]);
         });
-        this.log(`${path}: ${gone.length} removed at the provider`);
+        this.log(`${imapPath}: ${gone.length} ${since ? `removed at the provider or older than ${keepDays} days` : 'removed at the provider'}`);
+        for (const uid of gone) local.delete(uid);
       }
       const missing = serverUids.filter((u) => !local.has(u)).sort((a, b) => b - a);
       const take = missing.slice(0, BATCH_LIMIT);
       let added = 0;
       const newInbox: number[] = [];
-      const firstDone = getMeta(this.db, 'first_download_done') === '1' || getMeta(this.db, `done:${path}`) === '1';
+      const firstDone = getMeta(this.db, this.mk('first_download_done')) === '1' || getMeta(this.db, `done:${path}`) === '1';
       for (let i = 0; i < take.length; i += FETCH_CHUNK) {
         const chunk = take.slice(i, i + FETCH_CHUNK);
         const fetched: { uid: number; raw: Buffer; flags: Set<string>; emailId?: string; size: number; date?: number }[] = [];
@@ -374,6 +426,7 @@ export class Syncer {
           }
           const id = tx(this.db, () => {
             const id = storeMessage(this.db, m.raw, parsed, {
+              account: this.id,
               folder: path,
               uidvalidity,
               uid: m.uid,
@@ -402,7 +455,7 @@ export class Syncer {
         applyFilingRules(this.db, chunkIds);
         progress(added, missing.length - added);
       }
-      if (refreshFlags && local.size) await this.refreshFlags(client, path, uidvalidity);
+      if (refreshFlags && local.size) await this.refreshFlags(client, path, uidvalidity, since ? `${Math.min(...local)}:*` : '1:*');
       const localCount = (this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE folder = ?').get(path) as { n: number }).n;
       this.db
         .prepare('UPDATE folders SET uidvalidity = ?, last_sync = ?, server_count = ?, local_count = ? WHERE path = ?')
@@ -422,11 +475,11 @@ export class Syncer {
          WHERE m.id IN (${ids.join(',')}) AND m.seen = 0 AND m.date > ? AND ${SPAM_SQL} = 0 AND s.archived_at IS NULL`,
       )
       .all(Date.now() - 2 * 86_400_000) as { id: number }[];
-    if (recent.length) this.opts.onNewMail?.(recent.map((r) => r.id));
+    if (recent.length && this.settings().notify) this.opts.onNewMail?.(recent.map((r) => r.id), this.id);
   }
 
   /** Read/star marks changed elsewhere (another app, the provider's website). */
-  private async refreshFlags(client: ImapFlow, path: string, uidvalidity: number): Promise<void> {
+  private async refreshFlags(client: ImapFlow, path: string, uidvalidity: number, range = '1:*'): Promise<void> {
     const pending = new Set(
       (this.db.prepare('SELECT uid FROM pending WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
     );
@@ -437,7 +490,7 @@ export class Syncer {
     }[])
       current.set(r.uid, r.f);
     const changes: [number, number][] = [];
-    for await (const msg of client.fetch('1:*', { uid: true, flags: true }, { uid: true })) {
+    for await (const msg of client.fetch(range, { uid: true, flags: true }, { uid: true })) {
       if (pending.has(msg.uid)) continue;
       const fl = msg.flags ?? new Set<string>();
       const f = (fl.has('\\Seen') ? 1 : 0) | (fl.has('\\Flagged') ? 2 : 0) | (fl.has('\\Answered') ? 4 : 0);
@@ -457,11 +510,13 @@ export class Syncer {
    */
   private async pushPending(client: ImapFlow): Promise<void> {
     type Row = { id: number; folder: string; uidvalidity: number; uid: number; flag: string; value: number; tries: number };
-    const folders = (this.db.prepare('SELECT DISTINCT folder FROM pending').all() as { folder: string }[]).map((r) => r.folder);
-    for (const folder of folders) {
+    const folders = this.db
+      .prepare('SELECT DISTINCT p.folder, f.imap_path FROM pending p JOIN folders f ON f.path = p.folder WHERE f.account = ?')
+      .all(this.id) as { folder: string; imap_path: string }[];
+    for (const { folder, imap_path } of folders) {
       let lock;
       try {
-        lock = await client.getMailboxLock(folder);
+        lock = await client.getMailboxLock(imap_path);
       } catch {
         this.db.prepare('DELETE FROM pending WHERE folder = ?').run(folder);
         continue;
@@ -501,7 +556,7 @@ export class Syncer {
    * from the provider's spam folder and read inbox mail, then scores recent inbox mail again.
    */
   private async maintainFilter(): Promise<void> {
-    if (getMeta(this.db, 'first_download_done') !== '1') return;
+    if (getMeta(this.db, this.mk('first_download_done')) !== '1') return;
     const last = Number(getMeta(this.db, 'seed_at') ?? 0);
     if (Date.now() - last < 7 * 86_400_000) return;
     this.log('teaching the spam filter from the spam folder and the inbox');

@@ -1,6 +1,7 @@
-import { Archive, FilePen, Folder, Inbox, Mails, Send, Settings, ShieldAlert, ShieldCheck, SquarePen, Star, Trash2 } from 'lucide-react';
+import { Archive, FilePen, Folder, Inbox, Mails, Send, Settings, ShieldAlert, ShieldCheck, SquarePen, Star, Trash2, Layers } from 'lucide-react';
 import type { Status } from '../api.ts';
 import { Logo } from './bits.tsx';
+import { avatarStyle } from '../util.ts';
 import { relative } from '../util.ts';
 
 const MAIN = [
@@ -26,10 +27,16 @@ export function Sidebar(props: {
   onDrafts: () => void;
   onSettings: () => void;
   onFilters: () => void;
+  account: string;
+  onAccount: (id: string) => void;
 }) {
   const { status, view, screen } = props;
   const s = status?.sync;
-  const custom = (status?.folders ?? []).filter((f) => !f.special || !SPECIAL.has(f.special));
+  const accounts = status?.accounts ?? [];
+  const several = accounts.length > 1;
+  const custom = (status?.folders ?? []).filter(
+    (f) => (!f.special || !SPECIAL.has(f.special)) && (props.account === 'all' || (f.account ?? 'main') === props.account),
+  );
   const count = (v: string) => (v === 'inbox' ? status?.counts.inbox : v === 'spam' ? status?.counts.spam : 0) || 0;
   const syncing = s?.state === 'syncing' || s?.state === 'connecting';
   const pct = s?.progress && s.progress.total ? Math.round((s.progress.done / s.progress.total) * 100) : null;
@@ -41,6 +48,35 @@ export function Sidebar(props: {
         </div>
         <div className="brand-name">Inkwell</div>
       </div>
+      {several && (
+        <div className="accounts">
+          {accounts.map((a) => (
+            <button key={a.id} className={`account ${props.account === a.id ? 'on' : ''}`} onClick={() => props.onAccount(a.id)} title={a.address ?? a.id}>
+              <span className="account-dot" style={avatarStyle({ name: '', addr: a.address ?? a.id })}>
+                {(a.address ?? a.id)[0].toUpperCase()}
+              </span>
+              <span className="account-text">
+                <b>{a.address?.split('@')[0] ?? a.id}</b>
+                <small>
+                  @{a.address?.split('@')[1] ?? 'not set up'}
+                  {a.keepDays ? ` · ${a.keepDays} days` : ''}
+                </small>
+              </span>
+              {a.unread > 0 && <span className="count">{a.unread.toLocaleString()}</span>}
+              {(a.state === 'error' || a.state === 'no-account') && <span className="pulse err" />}
+            </button>
+          ))}
+          <button className={`account ${props.account === 'all' ? 'on' : ''}`} onClick={() => props.onAccount('all')}>
+            <span className="account-dot all">
+              <Layers size={15} />
+            </span>
+            <span className="account-text">
+              <b>All accounts</b>
+              <small>Every inbox together</small>
+            </span>
+          </button>
+        </div>
+      )}
       <button className="compose-btn" onClick={props.onCompose}>
         <SquarePen size={18} /> Compose
       </button>

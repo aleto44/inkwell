@@ -3,17 +3,33 @@
 # without echoing, so the password never passes through a chat or a command line.
 # Installed as /usr/local/bin/inkwell-mail-login by deploy/auto-deploy.sh. Run it over ssh:
 #
-#   ssh -t you@server inkwell-mail-login
+#   ssh -t you@server inkwell-mail-login                    the main account
+#   ssh -t you@server inkwell-mail-login --account gmail    another one (a short name you pick)
+#
+# Another account keeps only the last 30 days and the standard folders, without notifications,
+# until changed in the app (Settings > Accounts).
 #
 # Yahoo: Account info > Account security > Generate app password ("Other app", name it Inkwell).
 # Other providers work the same way; the IMAP and SMTP hosts can be changed when asked.
 #
-# Writes $INKWELL_HOME/secrets/account.env (mode 600, owner of the service folder); the server
-# re-reads it within a few seconds, no restart needed. The previous file is kept as account.env.previous.
+# Writes $INKWELL_HOME/secrets/account.env, or secrets/accounts/NAME.env for another account
+# (mode 600, owner of the service folder); the server picks it up within a few seconds, no restart
+# needed. The previous file is kept as .previous next to it.
 set -euo pipefail
 HOME_DIR=${INKWELL_HOME:-/srv/services/inkwell}
-FILE=$HOME_DIR/secrets/account.env
 OWNER=$(stat -c %U "$HOME_DIR")
+ACCOUNT=main
+if [ "${1:-}" = --account ]; then
+  ACCOUNT=${2:-}
+  [[ $ACCOUNT =~ ^[a-z0-9][a-z0-9-]{0,29}$ ]] || { echo "Name the account with lowercase letters, digits and dashes, e.g. --account gmail"; exit 1; }
+fi
+if [ "$ACCOUNT" = main ]; then
+  FILE=$HOME_DIR/secrets/account.env
+else
+  mkdir -p "$HOME_DIR/secrets/accounts"
+  FILE=$HOME_DIR/secrets/accounts/$ACCOUNT.env
+  echo "Adding the account \"$ACCOUNT\" (it keeps the last 30 days until you change it in the app)."
+fi
 
 read -rp "Email address: " ADDRESS
 [[ $ADDRESS == *@* ]] || { echo "That isn't an email address."; exit 1; }
@@ -28,6 +44,10 @@ esac
 read -rp "IMAP server [$IMAP]: " x; IMAP=${x:-$IMAP}
 read -rp "SMTP server [$SMTP]: " x; SMTP=${x:-$SMTP}
 read -rp "Your name, as it shows on mail you send: " NAME
+case $IMAP in
+  imap.gmail.com) echo "Gmail: turn on 2-Step Verification, then make an app password at myaccount.google.com/apppasswords." ;;
+  imap.mail.yahoo.com) echo "Yahoo: Account info > Account security > Generate app password." ;;
+esac
 read -rsp "App password (hidden): " PASS; echo
 PASS=${PASS// /}   # Yahoo shows it in groups of four; the spaces aren't part of it
 [ -n "$PASS" ] || { echo "No password given."; exit 1; }
@@ -45,7 +65,7 @@ echo "Signed in. $(grep -o '[0-9]* EXISTS' <<<"$out" | head -1 | sed 's/ EXISTS/
 
 # Plain KEY=value lines (no quoting): the server reads them as they are.
 umask 077
-tmp=$(mktemp "$HOME_DIR/secrets/.account.XXXXXX")
+tmp=$(mktemp "$(dirname "$FILE")/.account.XXXXXX")
 {
   printf 'INKWELL_ADDRESS=%s\n' "$ADDRESS"
   printf 'INKWELL_NAME=%s\n' "$NAME"

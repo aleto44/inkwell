@@ -9,6 +9,7 @@
 //   stats                              what's stored
 //   import PATH [--dry-run]            import an mbox file, a folder of .eml files, or a folder of those
 //                                      (Yahoo's data download: mail older than what its IMAP shows)
+//   remove-account NAME                delete another account's local copy (delete its secrets/accounts/NAME.env too)
 //   demo                               fill an empty data folder with made-up mail (screenshots, development)
 
 import { mkdirSync } from 'node:fs';
@@ -19,7 +20,7 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { createApp } from './app.ts';
 import { backupState, getMeta, openDb } from './db.ts';
 import { addClient, listClients, pairingCode, removeClient } from './clients.ts';
-import { Syncer } from './sync.ts';
+import { Accounts } from './accounts.ts';
 import { list, row } from './mailbox.ts';
 import { notifyAll } from './push.ts';
 import { seedDemo } from './demo.ts';
@@ -53,23 +54,24 @@ const db = () => {
 switch (command) {
   case 'serve': {
     const d = db();
-    const syncer = new Syncer(d, {
-      accountFile: values.account!,
-      statusFile: join(values.data!, 'sync-status.json'),
+    const accounts = new Accounts(d, {
+      mainFile: values.account!,
+      statusDir: values.data!,
       connect: values['imap-port'] ? { port: Number(values['imap-port']), secure: !values.insecure, tlsRejectUnauthorized: !values.insecure } : undefined,
-      onNewMail: (ids) => {
+      onNewMail: (ids, accountId) => {
         const items = ids.map((id) => row(d, id)).filter((x) => x != null);
         if (!items.length) return;
         const first = items[0]!;
+        const tagged = (t: string) => (accountId === 'main' ? t : `${t} · ${accounts.account(accountId)?.address ?? accountId}`);
         const notice =
           items.length === 1
-            ? { title: first.from.name || first.from.addr, body: first.subject || '(no subject)', tag: `m${first.id}`, url: `/m/${first.id}`, count: 1 }
-            : { title: `${items.length} new messages`, body: items.slice(0, 4).map((i) => `${i!.from.name || i!.from.addr}: ${i!.subject}`).join('\n'), tag: 'new-mail', url: '/', count: items.length };
+            ? { title: tagged(first.from.name || first.from.addr), body: first.subject || '(no subject)', tag: `m${first.id}`, url: `/m/${first.id}`, count: 1 }
+            : { title: tagged(`${items.length} new messages`), body: items.slice(0, 4).map((i) => `${i!.from.name || i!.from.addr}: ${i!.subject}`).join('\n'), tag: `new-mail-${accountId}`, url: '/', count: items.length };
         notifyAll(d, notice).catch((e) => console.error('push:', e));
       },
     });
     const app = createApp(d, {
-      syncer,
+      accounts,
       version: {
         commit: process.env.INKWELL_COMMIT ?? '',
         subject: process.env.INKWELL_SUBJECT ?? '',
@@ -83,9 +85,9 @@ switch (command) {
     }
     const port = Number(values.port);
     serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, () => console.log(`inkwell on :${port}, data in ${values.data}`));
-    if (!values['no-sync']) syncer.run();
+    if (!values['no-sync']) accounts.start();
     const stop = () => {
-      syncer.stop();
+      accounts.stop();
       d.close();
       process.exit(0);
     };
@@ -151,6 +153,23 @@ switch (command) {
     console.log(`${values['dry-run'] ? 'dry run: ' : ''}${r.read.toLocaleString()} messages read, ${r.added.toLocaleString()} ${values['dry-run'] ? 'would be added' : 'added'}, ${r.skipped.toLocaleString()} already here${r.failed ? `, ${r.failed} unreadable` : ''}`);
     break;
   }
+  case 'remove-account': {
+    const id = args[0];
+    if (!id || id === 'main') fail('usage: remove-account NAME   (not the main account)');
+    const d = db();
+    const ids = (d.prepare('SELECT id FROM messages WHERE account = ?').all(id) as { id: number }[]).map((r) => r.id);
+    d.exec('BEGIN');
+    for (const mid of ids) {
+      d.prepare('DELETE FROM search WHERE rowid = ?').run(mid);
+      d.prepare('DELETE FROM messages WHERE id = ?').run(mid);
+    }
+    d.prepare('DELETE FROM folders WHERE account = ?').run(id);
+    d.prepare("DELETE FROM meta WHERE key LIKE ? || ':%'").run(id);
+    d.prepare('DELETE FROM st.settings WHERE key = ?').run(`account:${id}`);
+    d.exec('COMMIT');
+    console.log(`removed ${ids.length} messages of ${id} from this copy (the provider keeps them). Delete secrets/accounts/${id}.env too, or it downloads again.`);
+    break;
+  }
   case 'demo': {
     const d = db();
     if ((d.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number }).n > 0) fail('this data folder already has mail; demo needs an empty one');
@@ -159,5 +178,5 @@ switch (command) {
     break;
   }
   default:
-    fail('commands: serve, pairing-code, add-client NAME, clients, remove-client ID|NAME, backup PATH, search QUERY, stats, import PATH, demo');
+    fail('commands: serve, pairing-code, add-client NAME, clients, remove-client ID|NAME, backup PATH, search QUERY, stats, import PATH, remove-account NAME, demo');
 }

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Loader2, Paperclip, SendHorizontal, Trash2, X } from 'lucide-react';
-import { api, type Address } from '../api.ts';
+import { api, type AccountInfo, type Address } from '../api.ts';
 import { Avatar, FileIcon } from './bits.tsx';
 import { bytes, displayName } from '../util.ts';
 
 export interface Draft {
   id: string;
+  /** Which account it's sent from (older drafts: the main one). */
+  account?: string;
   to: Address[];
   cc: Address[];
   bcc: Address[];
@@ -18,7 +20,7 @@ export interface Draft {
   forwardFiles?: { filename: string; size: number; mimeType: string }[];
 }
 
-export function Compose(props: { draft: Draft; onClose: (result: 'sent' | 'saved' | 'discarded') => void; onError: (msg: string) => void }) {
+export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose: (result: 'sent' | 'saved' | 'discarded') => void; onError: (msg: string) => void }) {
   const [d, setD] = useState<Draft>(props.draft);
   const [files, setFiles] = useState<File[]>([]);
   const [showCc, setShowCc] = useState(props.draft.cc.length > 0 || props.draft.bcc.length > 0);
@@ -87,6 +89,7 @@ export function Compose(props: { draft: Draft; onClose: (result: 'sent' | 'saved
     if (d.replyToId) form.set('replyToId', String(d.replyToId));
     if (d.forwardId) form.set('forwardId', String(d.forwardId));
     form.set('draftId', d.id);
+    form.set('account', d.account ?? 'main');
     for (const f of files) form.append('file', f, f.name);
     try {
       await api('/api/send', { method: 'POST', body: form });
@@ -118,6 +121,18 @@ export function Compose(props: { draft: Draft; onClose: (result: 'sent' | 'saved
         </button>
       </div>
       <div className="compose-scroll">
+        {props.accounts.length > 1 && (
+          <div className="cfield">
+            <span>From</span>
+            <select className="from-select" value={d.account ?? 'main'} onChange={(e) => set({ account: e.target.value })}>
+              {props.accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name ? `${a.name} <${a.address}>` : a.address}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <Recipients label="To" list={d.to} onChange={(to) => set({ to })} autoFocus={!d.to.length}>
           {!showCc && (
             <button className="icon-btn" style={{ width: 32, height: 32 }} onClick={() => setShowCc(true)} title="Cc and Bcc">

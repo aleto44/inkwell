@@ -240,6 +240,24 @@ export async function seedDemo(db: DB): Promise<number> {
     });
     n++;
   }
+  // A second account: the made-up "deals" address that only keeps 30 days.
+  for (const [path, name, special] of [['INBOX', 'Inbox', '\\Inbox'], ['Bulk', 'Bulk', '\\Junk']] as const) {
+    db.prepare("INSERT OR IGNORE INTO folders (path, account, imap_path, name, special, uidvalidity, seen_on_server) VALUES (?, 'deals', ?, ?, ?, 1, 1)").run(`deals:${path}`, path, name, special);
+  }
+  const DEALS = { name: 'Jordan Lee', address: 'jordan.deals@example.net' };
+  const deals: Demo[] = [
+    { folder: 'INBOX', from: trailhead, to: [DEALS], subject: 'Members get early access: winter boots', ago: 3 * H, html: card('Early access 🥾', '<p>Winter boots, 25% off for members until Friday.</p>', '#047857', 'Shop now') },
+    { folder: 'INBOX', from: fernleaf, to: [DEALS], subject: 'Your weekly flyer is here', ago: 1 * D + 4 * H, seen: true, html: card('This week at Fernleaf', '<p>Clementines, sourdough and the good olive oil are on sale.</p>', '#65a30d') },
+    { folder: 'INBOX', from: northwind, to: [DEALS], subject: 'Fares from $89 this weekend only', ago: 2 * D + 8 * H, html: card('Weekend fares ✈️', '<p>Lisbon, Reykjavík and Montréal from $89 each way.</p>', '#2563eb', 'See fares') },
+  ];
+  let duid = 0;
+  for (const m of deals) {
+    const raw = await compose(m, ids, now);
+    const parsed = await parseMessage(raw);
+    storeMessage(db, raw, parsed, { account: 'deals', folder: `deals:${m.folder}`, uidvalidity: 1, uid: ++duid, seen: !!m.seen, flagged: false, answered: false, size: raw.length }, { self: DEALS.address });
+    n++;
+  }
+  db.prepare("INSERT INTO st.settings (key, value) VALUES ('account:deals', ?) ON CONFLICT (key) DO NOTHING").run(JSON.stringify({ keepDays: 30, notify: false, folders: 'standard' }));
   db.prepare('UPDATE folders SET server_count = (SELECT COUNT(*) FROM messages WHERE folder = folders.path), local_count = (SELECT COUNT(*) FROM messages WHERE folder = folders.path), last_sync = ?').run(now);
   db.prepare("INSERT INTO st.rules (action, field, value, created_at) VALUES ('spam', 'domain', 'promo-blast.example', ?)").run(now);
   db.prepare("INSERT INTO st.rules (action, field, value, label_id, created_at) VALUES ('label', 'from', 'trips@northwind-air.example', ?, ?)").run(labelIds.get('Travel')!, now);

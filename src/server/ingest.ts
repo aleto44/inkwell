@@ -121,6 +121,8 @@ export function threadOf(p: Pick<Parsed, 'refs' | 'inReplyTo' | 'messageId'>, ke
 }
 
 export interface Placement {
+  /** The account it belongs to ('main' unless there are several). */
+  account?: string;
   folder: string;
   uidvalidity: number;
   uid: number;
@@ -147,12 +149,13 @@ export function storeMessage(db: DB, raw: Uint8Array, p: Parsed, place: Placemen
   const files = realAttachments(p);
   const res = db
     .prepare(
-      `INSERT INTO messages (key, folder, uidvalidity, uid, email_id, message_id, in_reply_to, refs, thread, date,
+      `INSERT INTO messages (account, key, folder, uidvalidity, uid, email_id, message_id, in_reply_to, refs, thread, date,
          from_name, from_addr, to_json, cc_json, reply_to, subject, snippet, seen, flagged, answered, attachments,
          size, unsubscribe, added_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
+      place.account ?? 'main',
       key,
       place.folder,
       place.uidvalidity,

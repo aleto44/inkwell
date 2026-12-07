@@ -87,6 +87,7 @@ export interface ListItem {
   answered: boolean;
   attachments: number;
   folder: string;
+  account: string;
   spam: boolean;
   deleted: boolean;
   archived: boolean;
@@ -101,7 +102,7 @@ export interface ListResult {
   total?: number;
 }
 
-export function list(db: DB, opts: { view: string; q?: string; cursor?: string | null; limit?: number }): ListResult {
+export function list(db: DB, opts: { view: string; q?: string; cursor?: string | null; limit?: number; account?: string }): ListResult {
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
   const q = opts.q?.trim() ? parseQuery(opts.q) : null;
   let view = opts.view;
@@ -111,6 +112,10 @@ export function list(db: DB, opts: { view: string; q?: string; cursor?: string |
   const vw = viewWhere(view, db);
   where.push(vw.sql);
   params.push(...vw.params);
+  if (opts.account && opts.account !== 'all') {
+    where.push('m.account = ?');
+    params.push(opts.account);
+  }
   if (q) {
     where.push(...q.where);
     params.push(...q.params);
@@ -182,6 +187,7 @@ function toItem(r: Record<string, unknown>): ListItem {
     answered: !!r.answered,
     attachments: r.attachments as number,
     folder: r.folder as string,
+    account: (r.account as string) ?? 'main',
     spam: !!r.is_spam,
     deleted: r.deleted_at != null,
     archived: r.archived_at != null,
@@ -191,12 +197,13 @@ function toItem(r: Record<string, unknown>): ListItem {
   return item;
 }
 
-export function counts(db: DB): Record<string, number> {
+export function counts(db: DB, account = 'all'): Record<string, number> {
+  const one = account !== 'all';
   const unread = (view: string) => {
     const w = viewWhere(view);
-    return (db.prepare(`SELECT COUNT(*) AS n FROM ${FROM} WHERE ${w.sql} AND m.seen = 0`).get(...w.params) as { n: number }).n;
+    return (db.prepare(`SELECT COUNT(*) AS n FROM ${FROM} WHERE ${w.sql} AND m.seen = 0${one ? ' AND m.account = ?' : ''}`).get(...w.params, ...(one ? [account] : [])) as { n: number }).n;
   };
-  const total = (db.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number }).n;
+  const total = (db.prepare(`SELECT COUNT(*) AS n FROM messages${one ? ' WHERE account = ?' : ''}`).get(...(one ? [account] : [])) as { n: number }).n;
   return { inbox: unread('inbox'), spam: unread('spam'), total };
 }
 

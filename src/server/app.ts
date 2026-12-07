@@ -11,11 +11,14 @@ import { readSource, realAttachments } from './ingest.ts';
 import { remoteImages, renderHtml, withInlineImages } from './render.ts';
 import { smtpSend, type Outgoing, type Sender } from './send.ts';
 import { subscribe, unsubscribe, vapidKeys } from './push.ts';
-import type { Syncer } from './sync.ts';
+import type { Accounts } from './accounts.ts';
+import { ACCOUNT_ID } from './accounts.ts';
+import { accountSettings } from './sync.ts';
+import { getSetting, setSetting } from './db.ts';
 
 export interface AppOptions {
   version?: Record<string, string>;
-  syncer?: Syncer;
+  accounts?: Accounts;
   send?: Sender;
 }
 
@@ -52,17 +55,29 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
   // ── Status ──
   app.get('/api/status', (c) => {
     const demo = getMeta(db, 'demo') === '1';
-    const s = demo
-      ? { state: 'idle', address: 'jordan@example.com', error: null, lastRound: Date.now() - 40_000, progress: null }
-      : (opts.syncer?.status ?? { state: 'no-account', address: null, error: null, lastRound: null, progress: null });
-    const folders = db.prepare('SELECT path, name, special, server_count AS server, local_count AS local, last_sync AS lastSync FROM folders ORDER BY path').all();
+    const accounts = (
+      demo
+        ? [
+            { id: 'main', address: 'jordan@example.com', name: 'Jordan Lee', state: 'idle' as const, error: null, lastRound: Date.now() - 40_000, progress: null, ...accountSettings(db, 'main') },
+            { id: 'deals', address: 'jordan.deals@example.net', name: 'Jordan Lee', state: 'idle' as const, error: null, lastRound: Date.now() - 50_000, progress: null, ...accountSettings(db, 'deals') },
+          ]
+        : (opts.accounts?.list() ?? [])
+    ).map((a) => ({ ...a, unread: counts(db, a.id).inbox }));
+    const main = accounts[0];
+    const s = main
+      ? { state: main.state, address: main.address, error: main.error, lastRound: main.lastRound, progress: main.progress }
+      : { state: 'no-account', address: null, error: null, lastRound: null, progress: null };
+    const folders = db
+      .prepare('SELECT path, account, name, special, server_count AS server, local_count AS local, last_sync AS lastSync FROM folders ORDER BY account, path')
+      .all();
     const labels = db.prepare('SELECT id, name, color FROM st.labels ORDER BY name COLLATE NOCASE').all();
-    const acct = opts.syncer?.account();
+    const account = c.req.query('account') ?? 'all';
     return c.json({
       sync: s,
-      name: demo ? 'Jordan Lee' : (acct?.name ?? ''),
+      accounts,
+      name: main?.name ?? '',
       firstDownloadDone: getMeta(db, 'first_download_done') === '1',
-      counts: counts(db),
+      counts: counts(db, account),
       folders,
       labels,
       spamFilter: trainingSize(db),
@@ -70,8 +85,22 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
   });
 
   app.post('/api/sync', (c) => {
-    opts.syncer?.wake();
+    opts.accounts?.wake();
     return c.json({ ok: true });
+  });
+
+  /** An account's settings: keep the last N days (null = everything), notifications, which folders. */
+  app.patch('/api/accounts/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!ACCOUNT_ID.test(id)) return c.json({ error: 'no such account' }, 404);
+    const b = (await c.req.json().catch(() => ({}))) as { keepDays?: unknown; notify?: unknown; folders?: unknown };
+    const cur = getSetting<Record<string, unknown>>(db, `account:${id}`) ?? {};
+    if (b.keepDays === null || (Number.isInteger(b.keepDays) && (b.keepDays as number) >= 1 && (b.keepDays as number) <= 3650)) cur.keepDays = b.keepDays;
+    if (typeof b.notify === 'boolean') cur.notify = b.notify;
+    if (b.folders === 'all' || b.folders === 'standard') cur.folders = b.folders;
+    setSetting(db, `account:${id}`, cur);
+    opts.accounts?.wake(id);
+    return c.json(accountSettings(db, id));
   });
 
   // ── Messages ──
@@ -80,7 +109,7 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     if (!(VIEWS as readonly string[]).includes(view) && !/^(folder|label|spam):./.test(view)) return c.json({ error: 'no such view' }, 400);
     try {
       const t = performance.now();
-      const res = list(db, { view, q: c.req.query('q'), cursor: c.req.query('cursor'), limit: Number(c.req.query('limit') ?? 50) });
+      const res = list(db, { view, q: c.req.query('q'), cursor: c.req.query('cursor'), limit: Number(c.req.query('limit') ?? 50), account: c.req.query('account') });
       return c.json({ ...res, ms: Math.round((performance.now() - t) * 10) / 10 });
     } catch (e) {
       // A search the index can't read (stray quotes, say) finds nothing rather than failing.
@@ -135,7 +164,7 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is number => Number.isInteger(x)).slice(0, 5000) : [];
     if (!ACTIONS.includes(body.action as Action)) return c.json({ error: 'unknown action' }, 400);
     const n = await act(db, ids, body.action as Action, typeof body.label === 'number' ? body.label : undefined);
-    if (body.action === 'read' || body.action === 'unread' || body.action === 'star' || body.action === 'unstar') opts.syncer?.wake();
+    if (body.action === 'read' || body.action === 'unread' || body.action === 'star' || body.action === 'unstar') opts.accounts?.wake();
     return c.json({ changed: n, items: ids.map((id) => row(db, id)).filter(Boolean) });
   });
 
@@ -273,10 +302,11 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
 
   // ── Sending ──
   app.post('/api/send', async (c) => {
-    const acct = opts.syncer?.account();
-    if (!acct) return c.json({ error: 'No mail account is set up yet.' }, 409);
     const form = await c.req.formData().catch(() => null);
     if (!form) return c.json({ error: 'expected a form' }, 400);
+    const accountId = String(form.get('account') || 'main');
+    const acct = opts.accounts?.account(accountId);
+    if (!acct) return c.json({ error: 'That mail account is not set up.' }, 409);
     const list = (k: string) =>
       String(form.get(k) ?? '')
         .split(/[,;\n]/)
@@ -336,7 +366,7 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
         const addr = a.replace(/^.*<([^>]+)>$/, '$1').toLowerCase();
         db.prepare(`INSERT INTO contacts (addr, score, last) VALUES (?, 5, ?) ON CONFLICT (addr) DO UPDATE SET score = score + 5, last = excluded.last`).run(addr, Date.now());
       }
-      setTimeout(() => opts.syncer?.wake(), 3000);
+      setTimeout(() => opts.accounts?.wake(accountId), 3000);
       return c.json({ ok: true, messageId: res.messageId });
     } catch (e) {
       return c.json({ error: `Not sent: ${(e as Error).message}` }, 502);

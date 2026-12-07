@@ -84,7 +84,7 @@ deploy() {
   rm -rf src.old
   install -m 644 src/deploy/docker-compose.yml docker-compose.yml
   install -m 644 src/deploy/snapshot.conf snapshot.conf
-  mkdir -p data secrets && chmod 700 secrets
+  mkdir -p data secrets/accounts && chmod 700 secrets secrets/accounts
   cat >.env <<EOF
 INKWELL_COMMIT=$commit
 INKWELL_SUBJECT='$subject'

@@ -19,6 +19,7 @@ export interface Item {
   answered: boolean;
   attachments: number;
   folder: string;
+  account: string;
   spam: boolean;
   deleted: boolean;
   archived: boolean;
@@ -48,6 +49,7 @@ export interface Label {
 
 export interface Folder {
   path: string;
+  account: string;
   name: string;
   special: string | null;
   server: number;
@@ -55,7 +57,22 @@ export interface Folder {
   lastSync: number | null;
 }
 
+export interface AccountInfo {
+  id: string;
+  address: string | null;
+  name: string;
+  state: 'no-account' | 'connecting' | 'syncing' | 'idle' | 'error';
+  error: string | null;
+  lastRound: number | null;
+  progress: { done: number; total: number; folder: string | null } | null;
+  keepDays: number | null;
+  notify: boolean;
+  folders: 'all' | 'standard';
+  unread: number;
+}
+
 export interface Status {
+  accounts: AccountInfo[];
   sync: {
     state: 'no-account' | 'connecting' | 'syncing' | 'idle' | 'error';
     address: string | null;
@@ -126,8 +143,8 @@ export interface Page {
   error?: string;
 }
 
-export function listMessages(view: string, q: string, cursor?: string | null): Promise<Page> {
-  const p = new URLSearchParams({ view });
+export function listMessages(view: string, q: string, cursor?: string | null, account = 'all'): Promise<Page> {
+  const p = new URLSearchParams({ view, account });
   if (q) p.set('q', q);
   if (cursor) p.set('cursor', cursor);
   return api<Page>(`/api/messages?${p}`);
@@ -136,7 +153,7 @@ export function listMessages(view: string, q: string, cursor?: string | null): P
 export const getMessage = (id: number) => api<Full>(`/api/messages/${id}`);
 export const getHtml = (id: number, images: boolean) => api<string>(`/api/messages/${id}/html${images ? '?images=1' : ''}`);
 export const doAction = (ids: number[], action: Action, label?: number) => post<{ changed: number; items: Item[] }>('/api/actions', { ids, action, label });
-export const getStatus = () => api<Status>('/api/status');
+export const getStatus = (account = 'all') => api<Status>(`/api/status?account=${encodeURIComponent(account)}`);
 
 /** Downloads an attachment with the token and opens or saves it. */
 export async function openAttachment(id: number, index: number, filename: string, mime: string): Promise<void> {
