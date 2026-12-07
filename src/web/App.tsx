@@ -290,7 +290,22 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
         refreshStatus();
         const inv = INVERSE[action];
         if (DONE[action]) {
-          showToast(`${DONE[action]}${ids.length > 1 ? ` · ${ids.length}` : ''}`, inv ? () => doAction(ids, inv).then(() => (load('refresh'), refreshStatus())) : undefined);
+          const undo = async () => {
+            // Put them back at once: a refresh only fetches the first page, so a message from further down
+            // the list wouldn't come back until a full reload.
+            const back = before.filter((i) => ids.includes(i.id));
+            if (leaves) setItems((cur) => [...cur.filter((i) => !ids.includes(i.id)), ...back].sort((x, y) => y.date - x.date));
+            try {
+              await doAction(ids, inv!);
+              if (!leaves) setItems((cur) => cur.map((i) => back.find((b) => b.id === i.id) ?? i));
+              else load('refresh'); // in case a refresh that started before the undo dropped them again
+            } catch (e) {
+              if (leaves) setItems((cur) => cur.filter((i) => !ids.includes(i.id)));
+              showToast((e as Error).message);
+            }
+            refreshStatus();
+          };
+          showToast(`${DONE[action]}${ids.length > 1 ? ` · ${ids.length}` : ''}`, inv ? undo : undefined);
         }
         if (action === 'spam' || action === 'notspam') setTimeout(() => load('refresh'), 400);
       } catch (e) {
