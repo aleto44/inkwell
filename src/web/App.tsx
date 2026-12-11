@@ -14,6 +14,16 @@ import { Sheet } from './ui/bits.tsx';
 import { displayName, longTime, replyAllList, uid, viewTitle } from './util.ts';
 import { Logo } from './ui/bits.tsx';
 
+// History entries the app made carry this state. When the phone reopens the app straight onto a message, Settings or
+// Spam filters (a cold start at /m/123), there is no list behind it in history, so Back (ours or the phone's) had
+// nowhere to go. Rebuild the stack once: the list, then the page we started on. A reload keeps INK, so it's skipped.
+const INK = { ink: 1 };
+if (location.pathname !== '/' && !(history.state as { ink?: number } | null)?.ink) {
+  const here = location.pathname + location.search + location.hash;
+  history.replaceState(INK, '', '/');
+  history.pushState(INK, '', here);
+}
+
 const INVERSE: Partial<Record<Action, Action>> = {
   archive: 'unarchive', unarchive: 'archive', delete: 'restore', restore: 'delete', spam: 'notspam', notspam: 'spam',
 };
@@ -213,7 +223,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
 
   const openItem = (it: Item) => {
     if (openId === it.id) return;
-    history[openId != null ? 'replaceState' : 'pushState']({}, '', `/m/${it.id}`);
+    history[openId != null ? 'replaceState' : 'pushState'](INK, '', `/m/${it.id}`);
     setLeaving(false);
     setOpenId(it.id);
   };
@@ -256,7 +266,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     setSelected(new Set());
     setSearching(false);
     setQuery('');
-    if (location.pathname !== '/') history.replaceState({}, '', '/');
+    if (location.pathname !== '/') history.replaceState(INK, '', '/');
     setOpenId(null);
     if (v !== view) {
       setItems([]);
@@ -281,7 +291,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       setSelected(new Set());
       if (leaves && openId != null && ids.includes(openId)) {
         if (wide && nextOpen) {
-          history.replaceState({}, '', `/m/${nextOpen.id}`);
+          history.replaceState(INK, '', `/m/${nextOpen.id}`);
           setOpenId(nextOpen.id);
         } else closeReader();
       }
@@ -415,13 +425,13 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
         setDrawer(false);
         setOpenId(null);
         setCustomTitle(null);
-        history.pushState({}, '', '/filters');
+        history.pushState(INK, '', '/filters');
         setScreen('filters');
       }}
       onSettings={() => {
         setDrawer(false);
         setOpenId(null);
-        history.pushState({}, '', '/settings');
+        history.pushState(INK, '', '/settings');
         setScreen('settings');
       }}
     />
@@ -438,7 +448,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
             status={status}
             onMenu={() => setDrawer(true)}
             onOpenView={(v, t) => {
-              history.pushState({}, '', '/');
+              history.pushState(INK, '', '/');
               goView(v, t);
             }}
             onChanged={() => (refreshStatus(), load('refresh'))}
@@ -454,7 +464,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
             onChanged={() => (refreshStatus(), load('refresh'))}
             toast={showToast}
             onOpenFilters={() => {
-              history.pushState({}, '', '/filters');
+              history.pushState(INK, '', '/filters');
               setScreen('filters');
             }}
           />
