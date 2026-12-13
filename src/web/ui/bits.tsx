@@ -1,5 +1,5 @@
-import { useEffect, type ReactNode } from 'react';
-import { Check, File, FileArchive, FileImage, FileSpreadsheet, FileText, Music, Video } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Check, File, X, FileArchive, FileImage, FileSpreadsheet, FileText, Music, Video } from 'lucide-react';
 import type { Address, Label } from '../api.ts';
 import { avatarStyle, initials, marked } from '../util.ts';
 
@@ -44,16 +44,74 @@ export function FileIcon({ mime, size = 18 }: { mime: string; size?: number }) {
   return <File size={size} />;
 }
 
+let sheetIds = 0;
+
+/**
+ * A panel that slides up from the bottom. It closes with the phone's Back button (it adds a history
+ * entry of its own, so Back doesn't close what's underneath), a swipe down, the ✕, a tap outside, or Escape.
+ */
 export function Sheet({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  const panel = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState(0);
+  const start = useRef<{ y: number; t: number } | null>(null);
+
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const id = ++sheetIds;
+    history.pushState({ ...(history.state ?? {}), sheet: id }, '', location.href);
+    const pop = () => (history.state as { sheet?: number } | null)?.sheet !== id && close.current();
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && dismiss();
+    window.addEventListener('popstate', pop);
     window.addEventListener('keydown', k);
-    return () => window.removeEventListener('keydown', k);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener('popstate', pop);
+      window.removeEventListener('keydown', k);
+      // Closed some other way (a menu item, say): take our history entry back off.
+      if ((history.state as { sheet?: number } | null)?.sheet === id) history.back();
+    };
+  }, []);
+
+  // Back undoes our history entry, and that closes the sheet (above).
+  const dismiss = () => ((history.state as { sheet?: number } | null)?.sheet ? history.back() : close.current());
+
+  const onTouchStart = (e: React.TouchEvent) => {
+    // Only from the top: further down, a swipe scrolls the sheet.
+    if ((panel.current?.scrollTop ?? 0) > 0) return (start.current = null);
+    start.current = { y: e.touches[0].clientY, t: Date.now() };
+  };
+  const onTouchMove = (e: React.TouchEvent) => {
+    if (!start.current) return;
+    const dy = e.touches[0].clientY - start.current.y;
+    if (dy > 0 && (panel.current?.scrollTop ?? 0) <= 0) setDrag(dy);
+    else if (drag) setDrag(0);
+  };
+  const onTouchEnd = () => {
+    if (!start.current) return;
+    const fast = drag > 40 && drag / (Date.now() - start.current.t) > 0.5;
+    start.current = null;
+    if (drag > 110 || fast) dismiss();
+    else setDrag(0);
+  };
+
   return (
-    <div className="scrim" onClick={onClose}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()} role="dialog">
-        <div className="grabber" />
+    <div className="scrim" onClick={dismiss}>
+      <div
+        ref={panel}
+        className={`sheet ${drag ? 'dragging' : ''}`}
+        style={drag ? { transform: `translateY(${drag}px)` } : undefined}
+        onClick={(e) => e.stopPropagation()}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        role="dialog"
+      >
+        <div className="sheet-top">
+          <div className="grabber" />
+          <button className="icon-btn sheet-x" onClick={dismiss} aria-label="Close">
+            <X size={20} />
+          </button>
+        </div>
         {children}
       </div>
     </div>

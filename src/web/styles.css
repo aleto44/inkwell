@@ -303,7 +303,11 @@ mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 4px; pa
 .sheet {
   width: 100%; max-width: 560px; max-height: 88vh; overflow: auto; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 26px 26px 0 0;
   box-shadow: var(--shadow); padding: 8px 18px calc(22px + var(--safe-bottom)); animation: sheet-up 0.32s cubic-bezier(0.2, 0.9, 0.2, 1);
+  overflow-x: hidden; overscroll-behavior: contain; transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.2, 1);
 }
+.sheet.dragging { transition: none; }
+.sheet-top { position: sticky; top: -8px; z-index: 1; display: flex; justify-content: center; margin: -8px -18px 0; padding: 8px 18px 0; background: var(--bg-2); }
+.sheet-x { position: absolute; right: 6px; top: 4px; width: 36px; height: 36px; }
 @media (min-width: 700px) { .sheet { border-radius: 24px; } }
 @keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
 .grabber { width: 40px; height: 5px; border-radius: 3px; background: var(--line-2); margin: 4px auto 12px; }
@@ -478,8 +482,9 @@ mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 4px; pa
 /* Sender details (tap the sender in a message) */
 .msg-who.tappable { cursor: pointer; border-radius: 10px; margin: -4px -6px; padding: 4px 6px; transition: background 0.15s; }
 .msg-who.tappable:hover, .msg-who.tappable:active { background: var(--panel-2); }
-.sender-sheet { max-height: 78vh; overflow-y: auto; overscroll-behavior: contain; }
-.sender-sheet h2 { word-break: break-word; }
+.sender-sheet { min-width: 0; }
+.sender-sheet h2 { word-break: break-word; padding-right: 32px; }
+.sender-sheet .note span, .sender-sheet .kv > div { overflow-wrap: anywhere; min-width: 0; }
 .sender-sheet .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
 .sender-sheet .dim { color: var(--text-3); }
 .sender-sheet .bad { color: var(--bad); }
