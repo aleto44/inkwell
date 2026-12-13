@@ -6,8 +6,9 @@ import type { DB } from './db.ts';
 import { getMeta } from './db.ts';
 import { ACTIONS, SPAM_REASONS, VIEWS, act, counts, emptyView, full, list, parsed, row, thread, type Action } from './mailbox.ts';
 import { checkToken, listClients, redeem, removeClient } from './clients.ts';
+import { senderReport } from './sender.ts';
 import { SPAM_THRESHOLD, applyFilingRulesWith, applySpamRules, listRules, ruleWhere, trainingSize, type Rule } from './spam.ts';
-import { readSource, realAttachments } from './ingest.ts';
+import { parseMessage, readSource, realAttachments } from './ingest.ts';
 import { remoteImages, renderHtml, withInlineImages } from './render.ts';
 import { smtpSend, type Outgoing, type Sender } from './send.ts';
 import { subscribe, unsubscribe, vapidKeys } from './push.ts';
@@ -151,6 +152,13 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
     });
+  });
+
+  app.get('/api/messages/:id/sender', async (c) => {
+    const id = Number(c.req.param('id'));
+    const raw = readSource(db, id);
+    if (!raw) return c.json({ error: 'no such message' }, 404);
+    return c.json(senderReport(db, id, raw, await parseMessage(raw)));
   });
 
   app.get('/api/messages/:id/source', (c) => {

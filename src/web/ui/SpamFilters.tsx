@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, Menu, Plus, ShieldAlert, ShieldCheck, Sparkles, Trash2, User, Inbox } from 'lucide-react';
+import { ChevronRight, Flag, Menu, Plus, ShieldAlert, ShieldCheck, Sparkles, Trash2, User, Inbox } from 'lucide-react';
 import { api, post, type Rule, type Status } from '../api.ts';
 
 interface Summary {
-  reasons: Record<'spam:you' | 'spam:rules' | 'spam:provider' | 'spam:filter' | 'spam:rescued', number>;
+  reasons: Record<'spam:you' | 'spam:rules' | 'spam:provider' | 'spam:redflags' | 'spam:filter' | 'spam:rescued', number>;
   rules: (Rule & { count: number })[];
   filter: { spam: number; ham: number; ready: boolean; threshold: number };
 }
@@ -24,7 +24,7 @@ export function SpamFilters(props: { status: Status | null; onMenu: () => void; 
     load();
   }, []);
 
-  const hidden = sum ? sum.reasons['spam:you'] + sum.reasons['spam:rules'] + sum.reasons['spam:provider'] + sum.reasons['spam:filter'] : 0;
+  const hidden = sum ? sum.reasons['spam:you'] + sum.reasons['spam:rules'] + sum.reasons['spam:provider'] + sum.reasons['spam:redflags'] + sum.reasons['spam:filter'] : 0;
   const spamRules = sum?.rules.filter((r) => r.action === 'spam' || r.action === 'notspam') ?? [];
   const other = sum?.rules.filter((r) => r.action === 'archive' || r.action === 'label') ?? [];
   const labelName = (id: number | null) => props.status?.labels.find((l) => l.id === id)?.name ?? 'a label';
@@ -67,6 +67,12 @@ export function SpamFilters(props: { status: Status | null; onMenu: () => void; 
           <div className="card" style={{ padding: 8 }}>
             <Reason view="spam:provider" icon={ShieldAlert} title="Yahoo's spam folder" text="Mail Yahoo put in Bulk. Yahoo deletes these after a while." />
             <Reason view="spam:rules" icon={ShieldCheck} title="Your rules" text="Senders, domains and words you said are spam (below)." />
+            <Reason
+              view="spam:redflags"
+              icon={Flag}
+              title="Red flags"
+              text="Tell-tale signs of scams: look-alike letters (Pαypal), digits for letters (CL0UD), random junk on the end of names and subjects, padding to fool filters. Open a message and tap the sender to see which."
+            />
             <Reason
               view="spam:filter"
               icon={Sparkles}

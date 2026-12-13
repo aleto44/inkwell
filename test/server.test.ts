@@ -12,6 +12,8 @@ import { sanitize, renderHtml } from '../src/server/render.ts';
 import { createApp } from '../src/server/app.ts';
 import { addClient } from '../src/server/clients.ts';
 import { seedDemo } from '../src/server/demo.ts';
+import { RED_FLAG_SPAM, redFlagScore, redFlags } from '../src/server/redflags.ts';
+import { parseAuthResults, readHeaders, sendingServer } from '../src/server/sender.ts';
 import { DatabaseSync } from 'node:sqlite';
 
 const fresh = () => openDb(mkdtempSync(join(tmpdir(), 'inkwell-test-')));
@@ -209,9 +211,84 @@ test('spam filters page: each hidden message has one reason, and rescued mail is
   const app = createApp(db);
   const h = { Authorization: `Bearer ${addClient(db, 't')}` };
   const sum = (await (await app.request('/api/spam/summary', { headers: h })).json()) as { reasons: Record<string, number>; rules: { action: string; count: number; id: number }[] };
-  assert.deepEqual(sum.reasons, { 'spam:you': 1, 'spam:rules': 1, 'spam:provider': 1, 'spam:filter': 0, 'spam:rescued': 1 });
+  assert.deepEqual(sum.reasons, { 'spam:you': 1, 'spam:rules': 1, 'spam:provider': 1, 'spam:redflags': 0, 'spam:filter': 0, 'spam:rescued': 1 });
   assert.deepEqual(sum.rules.map((r) => [r.action, r.count]).sort(), [['notspam', 1], ['spam', 1]]);
   const byRule = (await (await app.request(`/api/messages?view=spam:rule:${sum.rules.find((r) => r.action === 'spam')!.id}`, { headers: h })).json()) as { items: { id: number }[] };
   assert.deepEqual(byRule.items.map((i) => i.id), [viaRule]);
   assert.equal((await app.request('/api/views/inbox/read', { method: 'POST', headers: h })).status, 404, 'mark-all is gone');
+});
+
+test('red flags: scam shapes count, ordinary mail does not', () => {
+  const ids = (name: string, addr: string, subject: string, text = 'hello') => redFlags({ from: { name, addr }, subject, text }).map((f) => f.id).sort();
+  const score = (name: string, addr: string, subject: string, text = 'hello') => redFlagScore(redFlags({ from: { name, addr }, subject, text }));
+  // Real ones from a real inbox.
+  assert.deepEqual(
+    ids('CL0UD5torage5upportJ1IOXWKS4T8', 'x+5nlg@calema.racketivo.bond', "We've blocked your accountQCQYKCV2VI40QRQ", 'ALDI '.repeat(30) + 'Cloud Storage billing issue'),
+    ['cheap-domain', 'name-leet', 'name-random', 'padding', 'subject-random'],
+  );
+  assert.ok(score('LASTREmiindeerrVSHJF4CQJN', 'k@wazosu.dynorix.my.id', "We've blocked your accountIQICD4WEFJC71ZI") >= RED_FLAG_SPAM);
+  assert.ok(score('Coinbase', 'x@intowin.es', 'Deροsit Flagged fοr Verificatiοn') >= RED_FLAG_SPAM, 'Greek look-alikes');
+  assert.ok(score('iCIoud', 'x@example.net', 'Your Ap\u200CpIe ID Needs Verification') >= RED_FLAG_SPAM, 'hidden character inside a word');
+  // Ordinary mail, including shapes that look a bit like the above.
+  for (const [name, addr, subject] of [
+    ['Costco Travel', 'c@costcotravel.com', 'Costco Travel: Booking #C498126152'],
+    ['JetBrains', 'b@jetbrains.com', 'JetBrains: Invoice INVJBA4542212'],
+    ['MX5things LLC', 't@shipstation.com', 'Your order has been shipped!'],
+    ['Ticketmaster', 'n@email.ticketmaster.com', 'Have Tickets You Need to Sell?\u200B'],
+    ['Spruce', 's@crew.getspruce.com', '$30 Off with FREETIME30'],
+    ['Zoë Müller', 'z@example.de', 'STRENGTH TRAINING'],
+    ['Ru San', 'noreply@order.online', 'Your order (order #522be150)'],
+  ])
+    assert.ok(score(name, addr, subject) < RED_FLAG_SPAM, `${name}: ${subject}`);
+  assert.deepEqual(ids('AMC', 'a@amctheatres.com', 'Your order', '&zwnj; '.repeat(40)), [], 'entities are not padding');
+});
+
+test('red flags send inbox mail to Spam, with its own reason', async () => {
+  const db = fresh();
+  folders(db);
+  const id = await add(db, 'INBOX', { id: 'r1@x', from: 'CL0UD5torage5upport <x@scam.bond>', subject: 'We blocked your accountQCQYKCV2VI40QRQ', body: 'x' });
+  await add(db, 'INBOX', { id: 'r2@x', subject: 'Lunch', body: 'x' });
+  db.prepare('UPDATE messages SET red_score = ? WHERE id = ?').run(RED_FLAG_SPAM + 1, id);
+  assert.deepEqual(list(db, { view: 'spam:redflags' }).items.map((i) => i.id), [id]);
+  assert.deepEqual(list(db, { view: 'inbox' }).items.map((i) => i.subject), ['Lunch']);
+  await act(db, [id], 'notspam');
+  assert.equal(list(db, { view: 'inbox' }).items.length, 2, 'you overrule red flags');
+});
+
+test('sender details: the provider\'s checks, the sending server, and a plain reading', async () => {
+  const head =
+    'Received: from 127.0.0.1 by atlas.yahoo.com with HTTP; Sun, 13 Dec 2026 15:29:06 +0000\r\n' +
+    'Return-Path: <bounce@calema.racketivo.bond>\r\n' +
+    'Authentication-Results: mta.yahoo.com;\r\n dkim=pass header.i=@calema-racketivo-bond.20260707.gappssmtp.com header.s=20260707;\r\n' +
+    ' spf=pass smtp.mailfrom=calema.racketivo.bond;\r\n dmarc=pass(p=NONE) header.from=calema.racketivo.bond;\r\n' +
+    'Received: from 209.85.161.43 (EHLO mail-oo1-f43.google.com)\r\n by 10.253.233.87 with SMTPs; Sun, 13 Dec 2026 15:29:06 +0000\r\n' +
+    'Authentication-Results: fake.example; dmarc=pass header.from=paypal.com\r\n';
+  const r = new TextEncoder().encode(head + 'From: x@y\r\nSubject: s\r\n\r\nbody');
+  const hs = readHeaders(r);
+  const auth = parseAuthResults(hs.find((h) => h.name === 'authentication-results')!.value);
+  assert.deepEqual(auth, {
+    by: 'mta.yahoo.com',
+    spf: { result: 'pass', domain: 'calema.racketivo.bond' },
+    dkim: [{ result: 'pass', domain: 'calema-racketivo-bond.20260707.gappssmtp.com' }],
+    dmarc: { result: 'pass', domain: 'calema.racketivo.bond', policy: 'none' },
+  });
+  assert.deepEqual(sendingServer(hs.filter((h) => h.name === 'received').map((h) => h.value)), { host: 'mail-oo1-f43.google.com', ip: '209.85.161.43' });
+  assert.deepEqual(parseAuthResults('mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=REJECT) header.from=paypal.com').dmarc, { result: 'fail', domain: 'paypal.com', policy: 'reject' });
+
+  const db = fresh();
+  folders(db);
+  const fake = new TextEncoder().encode(
+    'Authentication-Results: mta.yahoo.com; spf=softfail smtp.mailfrom=evil.example; dmarc=fail(p=REJECT) header.from=paypal.com\r\n' +
+      'From: "service@paypal.com" <service@paypal.com>\r\nReply-To: help@evil.example\r\nTo: me@example.com\r\nSubject: Your account\r\nMessage-ID: <f@x>\r\n\r\nhi\r\n',
+  );
+  const p = await parseMessage(fake);
+  const id = storeMessage(db, fake, p, { folder: 'INBOX', uidvalidity: 1, uid: 1, seen: false, flagged: false, answered: false, size: fake.length }, { self: 'me@example.com' })!;
+  const app = createApp(db);
+  const h = { Authorization: `Bearer ${addClient(db, 't')}` };
+  const rep = (await (await app.request(`/api/messages/${id}/sender`, { headers: h })).json()) as { notes: { level: string; text: string }[]; replyTo: string };
+  assert.equal(rep.replyTo, 'help@evil.example');
+  assert.equal(rep.notes[0].level, 'bad');
+  assert.match(rep.notes[0].text, /probably forged/);
+  assert.ok(rep.notes.some((n) => n.level === 'warn' && n.text.includes('help@evil.example')));
+  assert.ok(rep.notes.some((n) => n.text.startsWith('First message')));
 });

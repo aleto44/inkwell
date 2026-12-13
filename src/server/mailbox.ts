@@ -4,13 +4,18 @@ import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import { parseQuery } from './query.ts';
 import { SPAM_THRESHOLD, listRules, ruleWhere, tokens, train, untrain } from './spam.ts';
+import { RED_FLAG_SPAM } from './redflags.ts';
 import { parseMessage, readSource, realAttachments, type Address, type Parsed } from './ingest.ts';
 
-/** Whether a message counts as spam: you, then rules, then the provider's spam folder, then the filter. */
+/**
+ * Whether a message counts as spam: you, then rules, then the provider's spam folder, then red
+ * flags (redflags.ts), then the learning filter.
+ */
 export const SPAM_SQL = `(CASE
   WHEN s.spam IS NOT NULL THEN s.spam
   WHEN m.rule_spam IS NOT NULL THEN m.rule_spam
   WHEN f.special = '\\Junk' THEN 1
+  WHEN f.special = '\\Inbox' AND m.red_score >= ${RED_FLAG_SPAM} THEN 1
   WHEN f.special = '\\Inbox' AND m.auto_spam >= ${SPAM_THRESHOLD} THEN 1
   ELSE 0 END)`;
 
@@ -30,7 +35,8 @@ export const SPAM_REASONS = {
   'spam:you': `s.spam = 1`,
   'spam:rules': `s.spam IS NULL AND m.rule_spam = 1`,
   'spam:provider': `s.spam IS NULL AND m.rule_spam IS NULL AND f.special = '\\Junk'`,
-  'spam:filter': `s.spam IS NULL AND m.rule_spam IS NULL AND f.special = '\\Inbox' AND m.auto_spam >= ${SPAM_THRESHOLD}`,
+  'spam:redflags': `s.spam IS NULL AND m.rule_spam IS NULL AND f.special = '\\Inbox' AND m.red_score >= ${RED_FLAG_SPAM}`,
+  'spam:filter': `s.spam IS NULL AND m.rule_spam IS NULL AND f.special = '\\Inbox' AND COALESCE(m.red_score, 0) < ${RED_FLAG_SPAM} AND m.auto_spam >= ${SPAM_THRESHOLD}`,
   // Not hidden: mail the provider called spam that you or a rule rescued.
   'spam:rescued': `f.special = '\\Junk' AND (s.spam = 0 OR (s.spam IS NULL AND m.rule_spam = 0))`,
 } as const;

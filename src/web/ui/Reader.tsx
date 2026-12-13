@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive, ArchiveRestore, ArrowLeft, Code, EyeOff, Forward, Inbox, Loader2, Mail, MailOpen, Reply, ReplyAll, RotateCcw,
-  ShieldAlert, ShieldCheck, Star, Tag, Trash2, Ellipsis, Ban,
+  ShieldAlert, ShieldCheck, Star, Tag, Trash2, Ellipsis, Ban, ShieldX, TriangleAlert, Info,
 } from 'lucide-react';
-import { api, getHtml, getMessage, openAttachment, post, type Action, type Full, type Item, type Label } from '../api.ts';
+import { api, getHtml, getMessage, getSender, openAttachment, post, type Action, type Address, type Full, type Item, type Label, type SenderReport } from '../api.ts';
 import { Avatar, FileIcon, LabelPill, Sheet } from './bits.tsx';
 import { bytes, displayName, longTime, shortTime } from '../util.ts';
 
@@ -215,6 +216,7 @@ export function Reader(p: ReaderProps) {
 
 function MessageCard(props: { item: Item; full: Full | null; open: boolean; me: string | null; onOpen: () => void; onReply: ReaderProps['onReply'] }) {
   const [full, setFull] = useState<Full | null>(props.full);
+  const [who, setWho] = useState(false);
   useEffect(() => {
     if (props.full) setFull(props.full);
   }, [props.full]);
@@ -242,9 +244,11 @@ function MessageCard(props: { item: Item; full: Full | null; open: boolean; me: 
   }
   return (
     <div className="msg">
+      {/* On the page itself, so it covers the reader's action bar (cards sit beneath it). */}
+      {who && createPortal(<SenderSheet id={it.id} me={props.me} onClose={() => setWho(false)} />, document.body)}
       <div className="msg-head">
         <Avatar who={it.from} size="sm" />
-        <div className="msg-who">
+        <div className="msg-who tappable" role="button" tabIndex={0} title="Who sent this?" onClick={() => setWho(true)} onKeyDown={(e) => e.key === 'Enter' && setWho(true)}>
           <div className="msg-name">
             <span>{displayName(it.from)}</span>
             <span className="msg-addr">{it.from.addr}</span>
@@ -266,6 +270,164 @@ function MessageCard(props: { item: Item; full: Full | null; open: boolean; me: 
         )}
       </div>
     </div>
+  );
+}
+
+const NOTE_ICON = { bad: ShieldX, warn: TriangleAlert, good: ShieldCheck, info: Info } as const;
+
+/** Who really sent a message: the checks the provider made, the raw addresses, and what they add up to. */
+function SenderSheet({ id, me, onClose }: { id: number; me: string | null; onClose: () => void }) {
+  const [r, setR] = useState<SenderReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    getSender(id).then(setR).catch((e) => setError((e as Error).message));
+  }, [id]);
+  const addrs = (list: Address[]) =>
+    list.map((a, i) => (
+      <div key={i}>
+        {a.name && <Exact s={a.name} />} <span className="mono">{a.addr}</span>
+        {me && a.addr === me && <span className="pill acct">you</span>}
+      </div>
+    ));
+  const check = (label: string, c: { result: string; domain: string | null } | null | undefined, verb: string, after?: string) => (
+    <div className="chk">
+      <span className={`chk-res ${c?.result === 'pass' ? 'pass' : c?.result === 'fail' || c?.result === 'softfail' ? 'fail' : ''}`}>{c?.result ?? 'none'}</span>
+      <b>{label}</b>
+      {c?.domain && (
+        <>
+          <small>{verb}</small> <span className="mono">{c.domain}</span>
+        </>
+      )}
+      {after && <small>{after}</small>}
+    </div>
+  );
+  return (
+    <Sheet onClose={onClose}>
+      <div className="sender-sheet">
+        {error && <p className="sub">{error}</p>}
+        {!r && !error && (
+          <div className="more-loader">
+            <Loader2 className="spin" size={20} />
+          </div>
+        )}
+        {r && (
+          <>
+            <h2>
+              <Exact s={r.from.name || r.from.addr} />
+            </h2>
+            <p className="sub mono">{r.from.addr}</p>
+            <div className="notes">
+              {r.notes.map((n, i) => {
+                const Icon = NOTE_ICON[n.level];
+                return (
+                  <div key={i} className={`note ${n.level}`}>
+                    <Icon size={17} />
+                    <span>{n.text}</span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="kv">
+              <span>From</span>
+              <div>{addrs([r.from])}</div>
+              {r.nameAddr && (
+                <>
+                  <span>Name claims</span>
+                  <div className="mono bad">{r.nameAddr}</div>
+                </>
+              )}
+              {r.replyTo && (
+                <>
+                  <span>Replies go to</span>
+                  <div className="mono">{r.replyTo}</div>
+                </>
+              )}
+              {r.sender && (
+                <>
+                  <span>Sent on behalf by</span>
+                  <div className="mono">{r.sender}</div>
+                </>
+              )}
+              {r.returnPath && (
+                <>
+                  <span>Bounces go to</span>
+                  <div className="mono">{r.returnPath}</div>
+                </>
+              )}
+              <span>To</span>
+              <div>{r.to.length ? addrs(r.to) : '—'}</div>
+              {r.cc.length > 0 && (
+                <>
+                  <span>Cc</span>
+                  <div>{addrs(r.cc)}</div>
+                </>
+              )}
+              {r.deliveredTo && (
+                <>
+                  <span>Delivered to</span>
+                  <div className="mono">{r.deliveredTo}</div>
+                </>
+              )}
+              {r.server && (
+                <>
+                  <span>Sending server</span>
+                  <div className="mono">
+                    {r.server.host ?? ''} {r.server.ip && <span className="dim">{r.server.ip}</span>}
+                  </div>
+                </>
+              )}
+              {r.messageId && (
+                <>
+                  <span>Message ID</span>
+                  <div className="mono dim">{r.messageId}</div>
+                </>
+              )}
+            </div>
+            <h3 className="sheet-h">Checks by {r.auth?.by || 'your provider'}</h3>
+            {r.auth ? (
+              <div className="checks">
+                {check('DMARC', r.auth.dmarc, 'the From address is', r.auth.dmarc?.policy ? `(policy: ${r.auth.dmarc.policy})` : undefined)}
+                {r.auth.dkim.length ? r.auth.dkim.map((k, i) => <div key={i}>{check('DKIM', k, 'signed by')}</div>) : check('DKIM', null, '')}
+                {check('SPF', r.auth.spf, 'server allowed by')}
+              </div>
+            ) : (
+              <p className="sub">None recorded.</p>
+            )}
+            <p className="sub fine">
+              {r.history.fromAddr} message{r.history.fromAddr === 1 ? '' : 's'} from this address, {r.history.fromDomain} from @{r.domain}
+              {r.filter != null && <> · learning filter {Math.round(r.filter * 100)}% spam</>}
+            </p>
+          </>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/**
+ * A name exactly as written, with anything outside plain English letters marked, so look-alikes
+ * (Cyrillic а for a, Greek ο for o) and hidden characters show.
+ */
+function Exact({ s }: { s: string }) {
+  const parts: { odd: boolean; t: string }[] = [];
+  for (const ch of s) {
+    const odd = /[\p{L}\p{M}\p{Cf}]/u.test(ch) && !/[A-Za-z\u00C0-\u017F]/.test(ch);
+    const shown = /\p{Cf}/u.test(ch) ? '·' : ch;
+    if (parts.length && parts[parts.length - 1].odd === odd) parts[parts.length - 1].t += shown;
+    else parts.push({ odd, t: shown });
+  }
+  return (
+    <>
+      {parts.map((p, i) =>
+        p.odd ? (
+          <mark key={i} className="odd" title="Not a plain English letter">
+            {p.t}
+          </mark>
+        ) : (
+          <span key={i}>{p.t}</span>
+        ),
+      )}
+    </>
   );
 }
 

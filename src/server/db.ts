@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS messages (
   unsubscribe     TEXT,
   rule_spam       INTEGER,          -- set by your rules (1 spam, 0 never spam), NULL = no rule
   auto_spam       REAL,             -- the trained filter's score, 0..1, NULL = not scored
+  red_score       INTEGER,          -- red flags (redflags.ts), summed weights, NULL = not checked
   added_at        INTEGER NOT NULL,
   UNIQUE (folder, uidvalidity, uid)
 );
@@ -202,7 +203,9 @@ function migrate(db: DB): void {
   if (!f.has('account')) db.exec("ALTER TABLE folders ADD COLUMN account TEXT NOT NULL DEFAULT 'main'");
   if (!f.has('imap_path')) db.exec('ALTER TABLE folders ADD COLUMN imap_path TEXT');
   db.exec('UPDATE folders SET imap_path = path WHERE imap_path IS NULL');
-  if (!cols('messages').has('account')) db.exec("ALTER TABLE messages ADD COLUMN account TEXT NOT NULL DEFAULT 'main'");
+  const m = cols('messages');
+  if (!m.has('account')) db.exec("ALTER TABLE messages ADD COLUMN account TEXT NOT NULL DEFAULT 'main'");
+  if (!m.has('red_score')) db.exec('ALTER TABLE messages ADD COLUMN red_score INTEGER');
   db.exec('CREATE INDEX IF NOT EXISTS messages_account_date ON messages (account, date DESC)');
 }
 

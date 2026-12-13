@@ -38,8 +38,16 @@ backing up.
   `newer:30d`, `older:1y`, `label:receipts`, `in:spam`, `in:anywhere`, and `-word` to leave things out. Results
   highlight the matching words and show how long the search took (single-digit milliseconds on a laptop).
 - **Your spam filter.** Rules first (always or never spam, by address, domain, subject, text or recipient), then the
-  provider's spam folder, then a Bayesian filter that learns from the provider's spam folder, your inbox and, most of all, what
-  you mark. "Never spam from this sender" overrides everything.
+  provider's spam folder, then red flags, then a Bayesian filter that learns from the provider's spam folder, your inbox
+  and, most of all, what you mark. "Never spam from this sender" overrides everything.
+- **Red flags.** Scammers send from domains they own, so the usual checks pass, but they randomise names and subjects so
+  no two copies match, and that has a shape: look-alike letters from other alphabets (`Pαypal`), digits for letters
+  (`CL0UD5torage`), random capitals glued on (`your accountQCQYKCV2VI40QRQ`), one word repeated to drown the filter,
+  throwaway domains (`.bond`, `.my.id`). Each sign has a weight; enough of them is spam, before the filter has learned a
+  thing. On the author's 11,000-message mailbox they catch 74 scams the provider let through, and nothing else.
+- **Who really sent this?** Tap the sender in a message: the provider's SPF, DKIM and DMARC results in plain words, the
+  exact name (look-alike letters highlighted), the address replies and bounces go to, the server that sent it, how much
+  mail you've had from that address and whether you've ever written to it, and any red flags.
 - **See what's hidden, and why.** The Spam filters page counts what each reason is hiding (your rules, one by one; the
   provider's spam folder; the learning filter; what you marked) and what was rescued from the provider's spam folder.
   Every number opens the messages behind it, and swiping right on one says "Not spam".
@@ -161,7 +169,7 @@ node test/integration/accounts.ts  # two accounts, keep-the-last-N-days
 ```
 
 - `src/server/`: `db.ts` (the two databases), `accounts.ts` (one sync per account), `ingest.ts` (parsing, search entries, contacts), `sync.ts` (IMAP),
-  `mailbox.ts` (views, conversations, actions), `importer.ts` (mbox and .eml imports), `query.ts` (search syntax), `spam.ts` (rules and the filter),
+  `mailbox.ts` (views, conversations, actions), `importer.ts` (mbox and .eml imports), `query.ts` (search syntax), `spam.ts` (rules and the filter), `redflags.ts` (scam shapes), `sender.ts` (who really sent a message),
   `render.ts` (safe HTML), `send.ts` (SMTP), `push.ts` (notifications), `app.ts` (HTTP API), `main.ts` (command line).
 - `src/web/`: the app (React, no UI framework). `styles.css` is the whole design.
 - TypeScript runs directly on Node 24 (type stripping): write only erasable TypeScript (no `enum`, no `namespace`).

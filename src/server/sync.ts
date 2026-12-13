@@ -15,6 +15,7 @@ import type { DB } from './db.ts';
 import { getMeta, getSetting, setMeta, tx } from './db.ts';
 import { parseMessage, readSource, storeMessage } from './ingest.ts';
 import { applyFilingRules, rebuildSeed, ruleVerdict, score, tokens, SPAM_THRESHOLD } from './spam.ts';
+import { RED_FLAGS_VERSION, RED_FLAG_SPAM, redFlagScore, redFlags } from './redflags.ts';
 import { SPAM_SQL } from './mailbox.ts';
 
 export interface Account {
@@ -263,6 +264,7 @@ export class Syncer {
       setMeta(this.db, this.mk('last_round'), String(Date.now()));
       this.writeStatus();
       if (more) continue;
+      await this.maintainRedFlags();
       if (this.id === 'main') await this.maintainFilter();
       await this.idle(client);
     }
@@ -448,7 +450,7 @@ export class Syncer {
           chunkIds.push(id);
           if (isInbox) {
             const s = score(this.db, tokens(parsed));
-            if (s != null) this.db.prepare('UPDATE messages SET auto_spam = ? WHERE id = ?').run(s, id);
+            this.db.prepare('UPDATE messages SET auto_spam = ?, red_score = ? WHERE id = ?').run(s, redFlagScore(redFlags(parsed)), id);
             newInbox.push(id);
           }
         }
@@ -552,6 +554,39 @@ export class Syncer {
   }
 
   /**
+   * Checks inbox mail for red flags that hasn't been checked yet: mail from before red flags
+   * existed, or all of it again when the checks change (RED_FLAGS_VERSION). The filter then
+   * relearns, since red-flagged mail teaches it what spam looks like.
+   */
+  private async maintainRedFlags(): Promise<void> {
+    const vk = this.mk('red_flags_version');
+    if (getMeta(this.db, vk) !== RED_FLAGS_VERSION) {
+      this.db.prepare('UPDATE messages SET red_score = NULL WHERE account = ?').run(this.id);
+      setMeta(this.db, vk, RED_FLAGS_VERSION);
+    }
+    const todo = this.db
+      .prepare(`SELECT m.id FROM messages m JOIN folders f ON f.path = m.folder WHERE m.account = ? AND f.special = '\\Inbox' AND m.red_score IS NULL`)
+      .all(this.id) as { id: number }[];
+    if (!todo.length) return;
+    this.log(`checking ${todo.length} inbox messages for red flags`);
+    let caught = 0;
+    const set = this.db.prepare('UPDATE messages SET red_score = ? WHERE id = ?');
+    for (const { id } of todo) {
+      const raw = readSource(this.db, id);
+      let n = 0;
+      try {
+        if (raw) n = redFlagScore(redFlags(await parseMessage(raw)));
+      } catch {
+        /* unreadable: no flags */
+      }
+      set.run(n, id);
+      if (n >= RED_FLAG_SPAM) caught++;
+    }
+    this.log(`red flags: ${caught} of ${todo.length} inbox messages look like spam`);
+    if (todo.length > 100) setMeta(this.db, 'seed_at', '0');
+  }
+
+  /**
    * Once a week (and after the first download), relearns the spam filter's starting knowledge
    * from the provider's spam folder and read inbox mail, then scores recent inbox mail again.
    */
@@ -562,9 +597,12 @@ export class Syncer {
     this.log('teaching the spam filter from the spam folder and the inbox');
     const pick = (sql: string) => this.db.prepare(sql).all() as { id: number }[];
     const spam = pick(`SELECT m.id FROM messages m JOIN folders f ON f.path = m.folder LEFT JOIN st.msg_state s ON s.key = m.key
-      WHERE f.special = '\\Junk' AND COALESCE(s.spam, 1) = 1 ORDER BY m.date DESC LIMIT 1500`);
+      WHERE (f.special = '\\Junk' AND COALESCE(s.spam, 1) = 1)
+         OR (f.special = '\\Inbox' AND s.spam IS NULL AND m.rule_spam IS NULL AND m.red_score >= ${RED_FLAG_SPAM})
+      ORDER BY m.date DESC LIMIT 1500`);
     const ham = pick(`SELECT m.id FROM messages m JOIN folders f ON f.path = m.folder LEFT JOIN st.msg_state s ON s.key = m.key
-      WHERE f.special = '\\Inbox' AND m.seen = 1 AND COALESCE(s.spam, 0) = 0 AND m.rule_spam IS NOT 1 ORDER BY m.date DESC LIMIT 3000`);
+      WHERE f.special = '\\Inbox' AND m.seen = 1 AND COALESCE(s.spam, 0) = 0 AND m.rule_spam IS NOT 1
+        AND (s.spam = 0 OR COALESCE(m.red_score, 0) < ${RED_FLAG_SPAM}) ORDER BY m.date DESC LIMIT 3000`);
     const samples: { toks: string[]; spam: boolean }[] = [];
     for (const [list, isSpam] of [[spam, true], [ham, false]] as const) {
       for (const { id } of list) {

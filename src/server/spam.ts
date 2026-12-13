@@ -12,6 +12,7 @@
 import type { DB } from './db.ts';
 import { tx, getMeta, setMeta } from './db.ts';
 import type { Parsed } from './ingest.ts';
+import { redFlags } from './redflags.ts';
 
 export const SPAM_THRESHOLD = 0.93;
 export const MIN_TRAINING = 40;
@@ -134,6 +135,7 @@ export function tokens(p: Pick<Parsed, 'subject' | 'text' | 'from' | 'html'> & {
   out.add(`links:${Math.min(links.length, 10)}`);
   if (p.html && p.text.length < 200) out.add('shape:html-little-text');
   if (p.subject === p.subject.toUpperCase() && /[A-Z]{4}/.test(p.subject)) out.add('shape:caps-subject');
+  for (const f of redFlags(p)) out.add(`flag:${f.id}`);
   return [...out];
 }
 

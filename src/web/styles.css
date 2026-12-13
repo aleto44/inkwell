@@ -474,3 +474,35 @@ mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 4px; pa
 .pill.acct { background: transparent; color: var(--text-3); }
 .from-select { flex: 1; background: none; border: 0; outline: 0; font-size: 15px; height: 34px; color: var(--text); }
 .from-select option { background: var(--bg-2); }
+
+/* Sender details (tap the sender in a message) */
+.msg-who.tappable { cursor: pointer; border-radius: 10px; margin: -4px -6px; padding: 4px 6px; transition: background 0.15s; }
+.msg-who.tappable:hover, .msg-who.tappable:active { background: var(--panel-2); }
+.sender-sheet { max-height: 78vh; overflow-y: auto; overscroll-behavior: contain; }
+.sender-sheet h2 { word-break: break-word; }
+.sender-sheet .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+.sender-sheet .dim { color: var(--text-3); }
+.sender-sheet .bad { color: var(--bad); }
+.sender-sheet mark.odd { background: rgba(255, 92, 122, 0.18); color: var(--bad); border-radius: 4px; padding: 0 1px; }
+.sender-sheet .notes { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
+.sender-sheet .note { display: flex; gap: 10px; align-items: flex-start; padding: 9px 11px; border-radius: 12px; font-size: 13.5px; line-height: 1.4; background: var(--panel-2); }
+.sender-sheet .note svg { flex: none; margin-top: 1px; }
+.sender-sheet .note.bad { background: rgba(255, 92, 122, 0.1); }
+.sender-sheet .note.bad svg { color: var(--bad); }
+.sender-sheet .note.warn { background: rgba(255, 181, 71, 0.1); }
+.sender-sheet .note.warn svg { color: var(--warn); }
+.sender-sheet .note.good { background: rgba(61, 220, 151, 0.1); }
+.sender-sheet .note.good svg { color: var(--good); }
+.sender-sheet .note.info svg { color: var(--text-3); }
+.sender-sheet .kv { display: grid; grid-template-columns: max-content 1fr; gap: 8px 14px; font-size: 13.5px; align-items: baseline; }
+.sender-sheet .kv > span { color: var(--text-3); font-size: 12.5px; }
+.sender-sheet .kv > div { min-width: 0; }
+.sender-sheet .sheet-h { font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-3); font-weight: 600; margin: 20px 0 8px; }
+.sender-sheet .checks { display: flex; flex-direction: column; gap: 6px; }
+.sender-sheet .chk { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 13.5px; }
+.sender-sheet .chk b { font-weight: 650; min-width: 48px; }
+.sender-sheet .chk small { color: var(--text-3); font-size: 12px; }
+.sender-sheet .chk-res { font-size: 11px; font-weight: 700; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; background: var(--panel-2); color: var(--text-2); min-width: 46px; text-align: center; }
+.sender-sheet .chk-res.pass { background: rgba(61, 220, 151, 0.14); color: var(--good); }
+.sender-sheet .chk-res.fail { background: rgba(255, 92, 122, 0.14); color: var(--bad); }
+.sender-sheet p.fine { margin-top: 16px; font-size: 12px; }

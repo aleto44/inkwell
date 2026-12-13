@@ -27,6 +27,31 @@ export interface Item {
   hit?: { subject: string; body: string };
 }
 
+export interface AuthCheck {
+  result: string;
+  domain: string | null;
+}
+
+/** Who really sent a message (src/server/sender.ts). */
+export interface SenderReport {
+  from: Address;
+  domain: string;
+  nameAddr: string | null;
+  replyTo: string | null;
+  returnPath: string | null;
+  sender: string | null;
+  to: Address[];
+  cc: Address[];
+  deliveredTo: string | null;
+  auth: { by: string; spf: AuthCheck | null; dkim: AuthCheck[]; dmarc: (AuthCheck & { policy: string | null }) | null } | null;
+  server: { host: string | null; ip: string | null } | null;
+  messageId: string | null;
+  history: { fromAddr: number; firstFromAddr: number | null; fromDomain: number; youWrote: number };
+  redFlags: { id: string; label: string; weight: number }[];
+  filter: number | null;
+  notes: { level: 'good' | 'info' | 'warn' | 'bad'; text: string }[];
+}
+
 export interface Full extends Item {
   cc: Address[];
   replyTo: string | null;
@@ -151,6 +176,7 @@ export function listMessages(view: string, q: string, cursor?: string | null, ac
 }
 
 export const getMessage = (id: number) => api<Full>(`/api/messages/${id}`);
+export const getSender = (id: number) => api<SenderReport>(`/api/messages/${id}/sender`);
 export const getHtml = (id: number, images: boolean) => api<string>(`/api/messages/${id}/html${images ? '?images=1' : ''}`);
 export const doAction = (ids: number[], action: Action, label?: number) => post<{ changed: number; items: Item[] }>('/api/actions', { ids, action, label });
 export const getStatus = (account = 'all') => api<Status>(`/api/status?account=${encodeURIComponent(account)}`);
