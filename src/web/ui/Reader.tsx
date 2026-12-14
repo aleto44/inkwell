@@ -449,10 +449,13 @@ function Body({ msg }: { msg: Full }) {
   const fit = () => {
     const doc = frame.current?.contentDocument;
     if (!doc) return;
-    setHeight(Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight ?? 0) + 2);
-    const ro = new ResizeObserver(() => setHeight(Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight ?? 0) + 2));
+    // Not documentElement.scrollHeight: that's never less than the frame's own height, so a short message
+    // (one with its pictures blocked, say) would keep the frame's starting height and leave a blank space.
+    const measure = () => setHeight(Math.max(doc.documentElement.offsetHeight, doc.body?.scrollHeight ?? 0) + 2);
+    measure();
+    const ro = new ResizeObserver(measure);
     if (doc.body) ro.observe(doc.body);
-    doc.querySelectorAll('img').forEach((img) => img.addEventListener('load', () => setHeight(doc.documentElement.scrollHeight + 2)));
+    doc.querySelectorAll('img').forEach((img) => img.addEventListener('load', measure));
   };
 
   return (

@@ -48,6 +48,8 @@ export function renderHtml(p: Parsed, opts: RenderOptions): string {
   body { padding: 18px 18px 22px; font: 15px/1.55 -apple-system, system-ui, "Segoe UI", Roboto, Inter, sans-serif;
          overflow-wrap: anywhere; word-break: normal; -webkit-text-size-adjust: 100%; }
   img { max-width: 100%; height: auto; }
+  /* A blocked image shows its alt text instead, which mail often puts in a line-height:0 cell, cutting it in half. */
+  img { line-height: normal; }
   table { max-width: 100% !important; }
   a { color: #4f46e5; }
   blockquote { margin: 0 0 0 .6em; padding-left: .8em; border-left: 3px solid #d9d9e3; color: #555; }
