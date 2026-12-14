@@ -22,7 +22,7 @@ export interface RedFlag {
 export const RED_FLAG_SPAM = 4;
 
 /** Change this when the checks change, so mail already checked is checked again. */
-export const RED_FLAGS_VERSION = '1';
+export const RED_FLAGS_VERSION = '2';
 
 /** Top-level domains that are nearly all throwaway sending domains in practice. */
 const CHEAP_TLDS = new Set([
@@ -82,13 +82,87 @@ function padding(text: string): boolean {
   return false;
 }
 
+/** The registrable part of a domain, roughly: mail.paypal.com -> paypal.com, x.co.uk -> x.co.uk. */
+export function baseDomain(domain: string): string {
+  const parts = domain.toLowerCase().split('.');
+  const two = parts.slice(-2).join('.');
+  return parts.length > 2 && /^(co|com|org|net|ac|gov|edu|my|biz|web)\.[a-z]{2}$/.test(two) ? parts.slice(-3).join('.') : two;
+}
+
+const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
+const SKIP = new Set(['head', 'style', 'script', 'title']);
+const HIDES = /(?:^|[;\s"'])(?:display\s*:\s*none|visibility\s*:\s*hidden)/i;
+
+/**
+ * How much readable text an HTML message shows, and how much it hides (inside display:none or
+ * visibility:hidden). Counts letters and digits only, so the invisible filler of a preview line
+ * (&#847; &zwnj; &shy;) counts for nothing.
+ */
+export function textShown(html: string): { shown: number; hidden: number; hiddenSites: Set<string> } {
+  let shown = 0;
+  let hidden = 0;
+  const hiddenSites = new Set<string>();
+  const stack: { tag: string; hides: boolean; skip: boolean }[] = [];
+  let hiding = 0;
+  let skipping = 0;
+  const count = (t: string) => {
+    if (skipping) return;
+    const n = (t.replace(/&[a-z]+;|&#x?[0-9a-f]+;/gi, ' ').match(/[\p{L}\p{N}]/gu) ?? []).length;
+    if (hiding) hidden += n;
+    else shown += n;
+  };
+  const tags = /<!--[\s\S]*?-->|<[!?][^>]*>|<(\/?)([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  let at = 0;
+  for (let m; (m = tags.exec(html)); ) {
+    count(html.slice(at, m.index));
+    at = tags.lastIndex;
+    if (!m[2]) continue; // a comment, <!DOCTYPE>, <?xml?>
+    const tag = m[2].toLowerCase();
+    if (m[1]) {
+      const i = stack.findLastIndex((e) => e.tag === tag);
+      if (i < 0) continue; // a stray closing tag
+      for (const e of stack.splice(i)) {
+        if (e.hides) hiding--;
+        if (e.skip) skipping--;
+      }
+    } else if (!VOID.has(tag) && !m[3].endsWith('/')) {
+      const style = /\bstyle\s*=\s*("[^"]*"|'[^']*')/i.exec(m[3])?.[1] ?? '';
+      const e = { tag, hides: HIDES.test(style), skip: SKIP.has(tag) };
+      if (e.hides) hiding++;
+      if (e.skip) skipping++;
+      stack.push(e);
+      if (hiding && tag === 'a') {
+        const site = /\bhref\s*=\s*["']?\s*https?:\/\/([^/?#"'\s>:]+)/i.exec(m[3])?.[1];
+        if (site) hiddenSites.add(site.toLowerCase());
+      }
+    }
+  }
+  count(html.slice(at));
+  return { shown, hidden, hiddenSites };
+}
+
+/**
+ * A whole hidden message under a few visible words: what you see is a picture and a line or two,
+ * and the filter reads someone else's harmless newsletter that you never see, copied with its links
+ * to that other company. Newsletters hide text too (a plain-text version of their pictures, a note
+ * for plain-text readers), but those links go to the sender's own site, and they show a real footer.
+ */
+function hiddenDecoy(html: string | null | undefined, senderDomain: string): boolean {
+  if (!html) return false;
+  const { shown, hidden, hiddenSites } = textShown(html);
+  if (hidden >= 1000 && shown < 50) return true;
+  if (hidden < 300 || hidden < 4 * shown || shown >= 300) return false;
+  const mine = baseDomain(senderDomain);
+  return [...hiddenSites].some((s) => baseDomain(s) !== mine);
+}
+
 function tld(domain: string): string {
   const parts = domain.split('.');
   const two = parts.slice(-2).join('.');
   return CHEAP_TLDS.has(two) ? two : (parts.at(-1) ?? '');
 }
 
-export function redFlags(p: Pick<Parsed, 'subject' | 'text' | 'from'>): RedFlag[] {
+export function redFlags(p: Pick<Parsed, 'subject' | 'text' | 'from'> & { html?: string | null }): RedFlag[] {
   const out: RedFlag[] = [];
   const name = p.from.name ?? '';
   const domain = (p.from.addr ?? '').split('@')[1] ?? '';
@@ -98,6 +172,8 @@ export function redFlags(p: Pick<Parsed, 'subject' | 'text' | 'from'>): RedFlag[
   if (randomTail(name)) out.push({ id: 'name-random', label: 'The sender name ends in random letters and digits', weight: 2 });
   if (randomTail(p.subject)) out.push({ id: 'subject-random', label: 'The subject ends in random letters and digits', weight: 2 });
   if (padding(p.text)) out.push({ id: 'padding', label: 'The text repeats one word over and over, to fool spam filters', weight: 2 });
+  if (hiddenDecoy(p.html, domain))
+    out.push({ id: 'hidden-decoy', label: 'Most of the message is hidden text you never see, there only to fool spam filters', weight: 4 });
   const t = tld(domain);
   if (CHEAP_TLDS.has(t)) out.push({ id: 'cheap-domain', label: `Sent from a .${t} address, a kind mostly used for throwaway mail`, weight: 1 });
   return out;

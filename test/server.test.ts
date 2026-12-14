@@ -243,6 +243,25 @@ test('red flags: scam shapes count, ordinary mail does not', () => {
   assert.deepEqual(ids('AMC', 'a@amctheatres.com', 'Your order', '&zwnj; '.repeat(40)), [], 'entities are not padding');
 });
 
+test('red flags: a hidden decoy newsletter under a picture, but not a newsletter\'s own hidden text', () => {
+  const flagged = (addr: string, html: string) => redFlags({ from: { name: 'Deals', addr }, subject: 'Hi', text: '', html }).some((f) => f.id === 'hidden-decoy');
+  const offers = Array.from({ length: 12 }, (_, i) => `<tr><td><a href="https://click.shoes.example/o/${i}">Up to ${i}% cashback on winter boots and coats</a></td></tr>`).join('');
+  const footer = '<p>This email is sent by a third party. To stop receiving these, <a href="https://unsub.example">click here</a>.</p>';
+  // What you see: one picture and a footer. What the filter reads: another company's newsletter.
+  const decoy = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "x"><html><head><title>Email Template</title><style>.a{color:red}</style></head><body>
+    <table style="display:none;width:100%"><tr><td><span style="display:none">&#847; &#847; &#847;</span><table>${offers}</table></td></tr></table>
+    <a href="https://pics.example/x"><img src="https://pics.example/x.png" alt="Special Notification"></a>${footer}</body></html>`;
+  assert.ok(flagged('news@autodeals.example', decoy));
+  assert.ok(flagged('someone@gmail.com', decoy), 'from a free mail address');
+  // A newsletter hiding a plain-text version of its pictures, linking to itself.
+  assert.ok(!flagged('news@email.shoes.example', decoy), 'its own links');
+  const plain = `<div style="display:none;max-height:0">${'For plain-text readers: our privacy notice explains what we collect and why. '.repeat(20)}</div><img src="https://shoes.example/hero.png">${footer}`;
+  assert.ok(!flagged('news@shoes.example', plain), 'no links to anyone else');
+  // Plenty of real text shown: a preview line and a hidden mobile layout are normal.
+  const real = `<span style="display:none">Our winter sale starts today</span><div style="display:none">${offers}</div><div>${'Our winter sale starts today with new boots, coats and hats for everyone. '.repeat(8)}</div>`;
+  assert.ok(!flagged('news@shoes.example', real));
+});
+
 test('red flags send inbox mail to Spam, with its own reason', async () => {
   const db = fresh();
   folders(db);

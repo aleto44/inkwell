@@ -43,8 +43,10 @@ backing up.
 - **Red flags.** Scammers send from domains they own, so the usual checks pass, but they randomise names and subjects so
   no two copies match, and that has a shape: look-alike letters from other alphabets (`Pαypal`), digits for letters
   (`CL0UD5torage`), random capitals glued on (`your accountQCQYKCV2VI40QRQ`), one word repeated to drown the filter,
-  throwaway domains (`.bond`, `.my.id`). Each sign has a weight; enough of them is spam, before the filter has learned a
-  thing. On the author's 11,000-message mailbox they catch 74 scams the provider let through, and nothing else.
+  throwaway domains (`.bond`, `.my.id`), and a whole hidden copy of some other company's newsletter under a picture, there
+  for the filter to read while you see only the picture. Each sign has a weight; enough of them is spam, before the filter
+  has learned a thing. On the author's 11,000-message mailbox they catch 134 scams the provider let through, and nothing
+  else.
 - **Who really sent this?** Tap the sender in a message: the provider's SPF, DKIM and DMARC results in plain words, the
   exact name (look-alike letters highlighted), the address replies and bounces go to, the server that sent it, how much
   mail you've had from that address and whether you've ever written to it, and any red flags.

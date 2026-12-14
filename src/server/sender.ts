@@ -9,7 +9,7 @@
 
 import type { DB } from './db.ts';
 import type { Address, Parsed } from './ingest.ts';
-import { redFlags, type RedFlag } from './redflags.ts';
+import { baseDomain as base, redFlags, type RedFlag } from './redflags.ts';
 
 export interface AuthCheck {
   result: string;
@@ -98,13 +98,6 @@ export function sendingServer(received: string[]): SenderReport['server'] {
     return { host: named && named !== ip && /[a-z]/i.test(named) ? named.toLowerCase() : null, ip };
   }
   return null;
-}
-
-/** The registrable part of a domain, roughly: mail.paypal.com -> paypal.com, x.co.uk -> x.co.uk. */
-function base(domain: string): string {
-  const parts = domain.toLowerCase().split('.');
-  const two = parts.slice(-2).join('.');
-  return parts.length > 2 && /^(co|com|org|net|ac|gov|edu|my|biz|web)\.[a-z]{2}$/.test(two) ? parts.slice(-3).join('.') : two;
 }
 
 const sameOrg = (a: string | null, b: string | null) => !!a && !!b && base(a) === base(b);
