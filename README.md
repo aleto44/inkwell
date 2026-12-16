@@ -45,7 +45,7 @@ backing up.
   (`CL0UD5torage`), random capitals glued on (`your accountQCQYKCV2VI40QRQ`), one word repeated to drown the filter,
   throwaway domains (`.bond`, `.my.id`), and a whole hidden copy of some other company's newsletter under a picture, there
   for the filter to read while you see only the picture. Each sign has a weight; enough of them is spam, before the filter
-  has learned a thing. On the author's 11,000-message mailbox they catch 130 scams the provider let through, and nothing
+  has learned a thing. On the author's 11,000-message mailbox they catch 134 scams the provider let through, and nothing
   else.
 - **Who really sent this?** Tap the sender in a message: the provider's SPF, DKIM and DMARC results in plain words, the
   exact name (look-alike letters highlighted), the address replies and bounces go to, the server that sent it, how much

@@ -22,7 +22,7 @@ export interface RedFlag {
 export const RED_FLAG_SPAM = 4;
 
 /** Change this when the checks change, so mail already checked is checked again. */
-export const RED_FLAGS_VERSION = '2';
+export const RED_FLAGS_VERSION = '3';
 
 /** Top-level domains that are nearly all throwaway sending domains in practice. */
 const CHEAP_TLDS = new Set([
@@ -96,11 +96,13 @@ const HIDES = /(?:^|[;\s"'])(?:display\s*:\s*none|visibility\s*:\s*hidden)/i;
 /**
  * How much readable text an HTML message shows, and how much it hides (inside display:none or
  * visibility:hidden). Counts letters and digits only, so the invisible filler of a preview line
- * (&#847; &zwnj; &shy;) counts for nothing.
+ * (&#847; &zwnj; &shy;) counts for nothing. Also the sites hidden links go to, and how many hidden
+ * links go nowhere (href="#" or empty).
  */
-export function textShown(html: string): { shown: number; hidden: number; hiddenSites: Set<string> } {
+export function textShown(html: string): { shown: number; hidden: number; hiddenSites: Set<string>; hiddenDead: number } {
   let shown = 0;
   let hidden = 0;
+  let hiddenDead = 0;
   const hiddenSites = new Set<string>();
   const stack: { tag: string; hides: boolean; skip: boolean }[] = [];
   let hiding = 0;
@@ -134,11 +136,12 @@ export function textShown(html: string): { shown: number; hidden: number; hidden
       if (hiding && tag === 'a') {
         const site = /\bhref\s*=\s*["']?\s*https?:\/\/([^/?#"'\s>:]+)/i.exec(m[3])?.[1];
         if (site) hiddenSites.add(site.toLowerCase());
+        else if (/\bhref\s*=\s*(["'])\s*#?\s*\1/i.test(m[3])) hiddenDead++;
       }
     }
   }
   count(html.slice(at));
-  return { shown, hidden, hiddenSites };
+  return { shown, hidden, hiddenSites, hiddenDead };
 }
 
 /**
@@ -146,11 +149,15 @@ export function textShown(html: string): { shown: number; hidden: number; hidden
  * and the filter reads someone else's harmless newsletter that you never see, copied with its links
  * to that other company. Newsletters hide text too (a plain-text version of their pictures, a note
  * for plain-text readers), but those links go to the sender's own site, and they show a real footer.
+ * Some copies strip the decoy's links to "#" and keep it short (mostly pictures), so a hidden block
+ * with nothing shown at all, or with several dead links, is enough. On an 11,000-message mailbox
+ * neither matched anything but scams.
  */
 function hiddenDecoy(html: string | null | undefined, senderDomain: string): boolean {
   if (!html) return false;
-  const { shown, hidden, hiddenSites } = textShown(html);
-  if (hidden >= 1000 && shown < 50) return true;
+  const { shown, hidden, hiddenSites, hiddenDead } = textShown(html);
+  if (hidden >= 300 && shown < 50) return true;
+  if (hidden >= 200 && hiddenDead >= 3) return true;
   if (hidden < 300 || hidden < 4 * shown || shown >= 300) return false;
   const mine = baseDomain(senderDomain);
   return [...hiddenSites].some((s) => baseDomain(s) !== mine);

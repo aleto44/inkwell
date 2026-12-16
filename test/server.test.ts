@@ -260,6 +260,15 @@ test('red flags: a hidden decoy newsletter under a picture, but not a newsletter
   // Plenty of real text shown: a preview line and a hidden mobile layout are normal.
   const real = `<span style="display:none">Our winter sale starts today</span><div style="display:none">${offers}</div><div>${'Our winter sale starts today with new boots, coats and hats for everyone. '.repeat(8)}</div>`;
   assert.ok(!flagged('news@shoes.example', real));
+  // A shorter decoy with its links stripped to "#", under a picture and nothing else.
+  const dead = Array.from({ length: 6 }, (_, i) => `<tr><td><a href="#">Scarves and stoles, look ${i}</a></td></tr>`).join('');
+  const stripped = `<table style="display:none"><tr><td><table>${dead}</table><p>${'Winter fragrances for every room. '.repeat(10)}</p></td></tr></table><a href="https://pics.example/x"><img src="https://pics.example/x.png" alt="image"></a>`;
+  assert.ok(flagged('service@mortgage.example', stripped), 'nothing shown');
+  const someText = stripped.replace('<a href="https://pics', `<p>${'Lower your monthly payment today. '.repeat(3)}</p><a href="https://pics`);
+  assert.ok(flagged('service@mortgage.example', someText), 'dead hidden links');
+  // A newsletter's own hidden preview line, with a "#" link or two, stays clean.
+  const preview = `<div style="display:none">${'Our winter sale starts today. '.repeat(10)}<a href="#">View online</a></div><div>${'Our winter sale starts today with new boots, coats and hats for everyone. '.repeat(8)}</div>`;
+  assert.ok(!flagged('news@shoes.example', preview), 'one dead link in a preview line');
 });
 
 test('red flags send inbox mail to Spam, with its own reason', async () => {
