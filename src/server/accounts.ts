@@ -93,6 +93,14 @@ export class Accounts {
     for (const [sid, s] of this.syncers) if (!id || id === sid) s.wake();
   }
 
+  /** Looks for new mail in every account now; done when it's here (or after `ms`: false). */
+  async checkNow(ms = 15_000): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), ms)));
+    const all = Promise.all([...this.syncers.values()].map((s) => s.checkNow())).then(() => true);
+    return Promise.race([all, late]).finally(() => clearTimeout(timer));
+  }
+
   /** Every account with its sync state and settings, main first. */
   list(): AccountInfo[] {
     return [...this.files().keys()].map((id) => {

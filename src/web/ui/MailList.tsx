@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, Inbox, Loader2, Menu, Paperclip, RotateCcw, Search, ShieldAlert, SquarePen, Star, Trash2, X, Zap } from 'lucide-react';
+import { Archive, ArchiveRestore, Inbox, Loader2, Menu, Paperclip, RefreshCw, RotateCcw, Search, ShieldAlert, SquarePen, Star, Trash2, X, Zap } from 'lucide-react';
 import type { Action, Item, Label } from '../api.ts';
 import { Avatar, LabelPill, Marked } from './bits.tsx';
 import { displayName, groupOf, shortTime } from '../util.ts';
 
 const SWIPE_COMMIT = 0.32;
+/** How far to pull the list down to check for new mail, in px on screen (your finger moves twice that). */
+const PULL_COMMIT = 56;
 
 export interface ListProps {
   title: string;
@@ -29,6 +31,8 @@ export interface ListProps {
   onClearSelection: () => void;
   onAct: (ids: number[], action: Action) => void;
   onMore: () => void;
+  /** Pulled down from the top: check for new mail. */
+  onRefresh: () => Promise<void>;
   onMenu: () => void;
   onCompose: () => void;
   headerExtra?: ReactNode;
@@ -51,6 +55,8 @@ export function MailList(p: ListProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [focus, setFocus] = useState(false);
   const [compactFab, setCompactFab] = useState(false);
+
+  const pull = usePullDown(listRef, !p.searching && !p.selected.size, p.onRefresh);
 
   // Infinite scroll.
   const onScroll = () => {
@@ -198,6 +204,13 @@ export function MailList(p: ListProps) {
         </div>
       )}
       <div className="list" ref={listRef} onScroll={onScroll}>
+        <div className={`pull ${pull.dragging ? '' : 'settle'}`} style={{ height: pull.height }} role="status" aria-label={pull.busy ? 'Checking for new mail' : undefined}>
+          <RefreshCw
+            size={20}
+            className={pull.busy ? 'spin' : undefined}
+            style={pull.busy ? undefined : { transform: `rotate(${pull.height * 4}deg)`, opacity: Math.min(1, pull.height / PULL_COMMIT) }}
+          />
+        </div>
         {p.loading && !p.items.length ? (
           Array.from({ length: 8 }, (_, i) => <div key={i} className="skeleton" style={{ opacity: 1 - i * 0.1 }} />)
         ) : !p.items.length ? (
@@ -239,6 +252,63 @@ export function MailList(p: ListProps) {
       )}
     </>
   );
+}
+
+/** Pull the list down from its top to refresh. Sideways moves are left to the rows' own swipes. */
+function usePullDown(ref: React.RefObject<HTMLDivElement | null>, enabled: boolean, onRefresh: () => Promise<void>) {
+  const [height, setHeight] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const now = useRef({ enabled, onRefresh, busy });
+  now.current = { enabled, onRefresh, busy };
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    let from: { x: number; y: number } | null = null;
+    let pulling = false;
+    let h = 0;
+    const start = (e: TouchEvent) => {
+      pulling = false;
+      from = now.current.enabled && !now.current.busy && e.touches.length === 1 && el.scrollTop <= 0 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+    };
+    const move = (e: TouchEvent) => {
+      if (!from) return;
+      const dx = e.touches[0].clientX - from.x;
+      const dy = e.touches[0].clientY - from.y;
+      if (!pulling) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        if (dy <= Math.abs(dx) || !now.current.enabled) return void (from = null);
+        pulling = true;
+        setDragging(true);
+      }
+      if (e.cancelable) e.preventDefault(); // or the browser scrolls instead
+      h = Math.max(0, Math.min(PULL_COMMIT * 1.5, dy / 2));
+      setHeight(h);
+    };
+    const end = (e: TouchEvent) => {
+      from = null;
+      if (!pulling) return;
+      pulling = false;
+      setDragging(false);
+      if (e.type === 'touchcancel' || h < PULL_COMMIT) return setHeight(0);
+      setHeight(PULL_COMMIT);
+      setBusy(true);
+      now.current.onRefresh().finally(() => (setBusy(false), setHeight(0)));
+    };
+    el.addEventListener('touchstart', start, { passive: true });
+    el.addEventListener('touchmove', move, { passive: false });
+    el.addEventListener('touchend', end);
+    el.addEventListener('touchcancel', end);
+    return () => {
+      el.removeEventListener('touchstart', start);
+      el.removeEventListener('touchmove', move);
+      el.removeEventListener('touchend', end);
+      el.removeEventListener('touchcancel', end);
+    };
+  }, [ref]);
+
+  return { height, dragging, busy };
 }
 
 const isSpamView = (v: string) => v === 'spam' || (v.startsWith('spam:') && v !== 'spam:rescued');

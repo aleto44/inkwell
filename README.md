@@ -26,7 +26,7 @@ Mail apps on a phone search your provider's server one slow request at a time, a
 can take a long time, if it finds it at all. Inkwell keeps the whole mailbox in a SQLite database with a full-text
 index on a server you own, so every search covers everything, instantly.
 
-Your provider stays the real mailbox: Inkwell downloads everything, keeps up with new mail within seconds (IMAP IDLE),
+Your provider stays the real mailbox: Inkwell downloads everything, keeps up with new mail (IMAP IDLE, or pull down to check now),
 and sends through the provider's SMTP. The provider never loses anything because of Inkwell. What *you* decide (what you
 delete, archive, label or call spam, your rules) lives in Inkwell's own small database, which is the only thing that needs
 backing up.
@@ -103,7 +103,8 @@ backing up.
 
 - **Sync** (`src/server/sync.ts`): one IMAP connection. Each round sends queued read/star marks, downloads messages it
   doesn't have (newest first, in batches, so new mail never waits behind the first big download), drops what the provider
-  no longer has, and refreshes read/star marks. Between rounds it waits on the inbox with IDLE.
+  no longer has, and refreshes read/star marks. Between rounds it waits on the inbox with IDLE. Some
+  providers (Yahoo) announce new mail late: pull the list down to check right away.
 - **Identity**: a message's state is keyed by its `Message-ID`, so it survives downloading everything again, even from
   another provider. Restore `state.db`, let it sync, and every deletion, label and spam mark is back.
 - **Deleting** only hides a message in Inkwell. If a message disappears *at the provider* (deleted in another app, or the

@@ -177,6 +177,23 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     [effView, effQuery, cursor, account],
   );
 
+  // Pull down, or the ↻ button: ask the provider now, and show what came.
+  const [checking, setChecking] = useState(false);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const checkMail = useCallback(async () => {
+    setChecking(true);
+    try {
+      const r = await post<{ checked: boolean }>('/api/sync');
+      if (!r.checked) showToast("Your mail provider isn't answering. Still trying.");
+    } catch {
+      showToast("Couldn't reach the server");
+    }
+    await loadRef.current('refresh');
+    refreshStatus();
+    setChecking(false);
+  }, [showToast, refreshStatus]);
+
   useEffect(() => {
     const t = setTimeout(() => load('reset'), effQuery ? 110 : 0);
     return () => clearTimeout(t);
@@ -498,6 +515,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
                 onClearSelection={() => setSelected(new Set())}
                 onAct={act}
                 onMore={() => load('more')}
+                onRefresh={checkMail}
                 onMenu={() => setDrawer(true)}
                 onCompose={() => setCompose({ id: uid(), account: fromAccount(), to: [], cc: [], bcc: [], subject: '', text: '' })}
                 headerExtra={
@@ -513,8 +531,8 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
                         Empty
                       </button>
                     )}
-                    <button className="icon-btn" title="Check for new mail" onClick={() => post('/api/sync').then(() => setTimeout(() => load('refresh'), 1500))}>
-                      <RefreshCw size={19} />
+                    <button className="icon-btn" title="Check for new mail" disabled={checking} onClick={checkMail}>
+                      <RefreshCw size={19} className={checking ? 'spin' : undefined} />
                     </button>
                   </>
                 }

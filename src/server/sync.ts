@@ -3,7 +3,8 @@
 // Each round: send queued read/star marks, then for every folder download the messages we don't
 // have (newest first, at most BATCH_LIMIT per folder per round so new mail never waits long behind
 // a big first download), drop the ones the provider no longer has, and refresh read/star marks.
-// Between rounds it waits on the inbox with IDLE, so new mail arrives within seconds.
+// Between rounds it waits on the inbox with IDLE. Some providers (Yahoo) announce new mail minutes
+// late, so the app can also ask for a look right away (checkNow).
 //
 // Deleting in Inkwell never deletes at the provider (see mailbox.ts). If a message disappears from
 // the provider (deleted in another app, or its spam folder emptied), the copy here goes too:
@@ -79,6 +80,10 @@ const BATCH_LIMIT = 400;
 const FETCH_CHUNK = 25;
 const FULL_ROUND_MS = 10 * 60_000;
 const IDLE_MS = 4 * 60_000;
+/** After an error, wait at least this long before signing in again, however often someone asks. */
+const MIN_RETRY_MS = 15_000;
+/** A connection that worked this long and then dropped is just reconnected (Yahoo drops them hourly). */
+const STEADY_MS = 60_000;
 const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
 
 /** Per-account choices, kept in state.db (`settings` key `account:<id>`), changed in the app. */
@@ -111,7 +116,9 @@ export interface SyncerOptions {
   /** Where to write the sync state for monitoring (server-watch reads it). */
   statusFile?: string;
   /** For tests: connect somewhere other than port 993 with TLS. */
-  connect?: { port?: number; secure?: boolean; tlsRejectUnauthorized?: boolean };
+  connect?: { port?: number; secure?: boolean; tlsRejectUnauthorized?: boolean; disableAutoIdle?: boolean };
+  /** For tests: shorter waits. */
+  timing?: { steadyMs?: number };
 }
 
 export class Syncer {
@@ -121,6 +128,10 @@ export class Syncer {
   private client: ImapFlow | null = null;
   private wakeUp: (() => void) | null = null;
   private stopped = false;
+  /** wake() was called since the last round started: don't wait before the next one. */
+  private woken = false;
+  /** checkNow() calls waiting for the inbox to be looked at. */
+  private asked: (() => void)[] = [];
   private accountStamp = '';
   private lastFull = 0;
   /** The inbox as the last round left it, to notice mail that came in since. */
@@ -180,7 +191,16 @@ export class Syncer {
 
   /** Ends the wait between rounds (new marks to send, "sync now", a sent message). */
   wake(): void {
+    this.woken = true;
     this.wakeUp?.();
+  }
+
+  /** Looks for new mail right away, also in the middle of a round; done when any new inbox mail is here. */
+  checkNow(): Promise<void> {
+    return new Promise((resolve) => {
+      this.asked.push(resolve);
+      this.wake();
+    });
   }
 
   stop(): void {
@@ -201,6 +221,7 @@ export class Syncer {
         continue;
       }
       this.status = { ...this.status, state: 'connecting', address: acct.address };
+      const started = Date.now();
       try {
         await this.session(acct);
         backoff = 15_000;
@@ -208,11 +229,20 @@ export class Syncer {
         const msg = (e as Error & { responseText?: string; authenticationFailed?: boolean }).authenticationFailed
           ? 'The provider refused the password. Run inkwell-mail-login again with a new app password.'
           : ((e as { responseText?: string }).responseText ?? (e as Error).message);
+        if (this.stopped) break;
+        if (Date.now() - started > (this.opts.timing?.steadyMs ?? STEADY_MS)) {
+          this.log(`connection dropped (${msg}); reconnecting`);
+          backoff = 15_000;
+          await this.sleep(1_000);
+          continue;
+        }
         this.log(`error: ${msg}`);
         this.status = { ...this.status, state: 'error', error: msg, progress: null };
         setMeta(this.db, this.mk('last_error'), JSON.stringify({ at: Date.now(), message: msg }));
         this.writeStatus();
+        const earliest = Date.now() + MIN_RETRY_MS;
         await this.sleep(backoff);
+        while (!this.stopped && Date.now() < earliest) await this.sleep(earliest - Date.now());
         backoff = Math.min(backoff * 2, 5 * 60_000);
       } finally {
         this.client?.close();
@@ -243,6 +273,7 @@ export class Syncer {
       logger: false,
       maxIdleTime: 5 * 60_000,
       autoIdleDelay: 1000,
+      disableAutoIdle: c.disableAutoIdle,
     });
     this.client = client;
     client.on('error', (e: Error) => this.log(`connection: ${e.message}`));
@@ -257,6 +288,7 @@ export class Syncer {
       }
       const full = Date.now() - this.lastFull > FULL_ROUND_MS;
       this.status = { ...this.status, state: 'syncing' };
+      this.woken = false;
       await this.pushPending(client);
       const more = await this.round(client, acct, full);
       if (full) this.lastFull = Date.now();
@@ -287,7 +319,7 @@ export class Syncer {
     client.on('expunge', onChange);
     client.on('close', onChange);
     try {
-      await this.sleep(IDLE_MS);
+      if (!this.woken) await this.sleep(IDLE_MS);
     } finally {
       client.off('exists', onChange);
       client.off('flags', onChange);
@@ -337,7 +369,11 @@ export class Syncer {
 
   /** One pass over every folder. True when there's more to download. */
   private async round(client: ImapFlow, acct: Account, full: boolean): Promise<boolean> {
-    const folders = await this.folders(client);
+    let folders = await this.folders(client);
+    // Someone asked for new mail: only the inbox and spam, to go easy on the provider.
+    if (this.asked.length && !full && getMeta(this.db, this.mk('first_download_done')) === '1') {
+      folders = folders.filter((f) => f.path.toUpperCase() === 'INBOX' || f.specialUse === '\\Junk');
+    }
     let more = false;
     let totalMissing = 0;
     let totalDone = 0;
@@ -351,6 +387,9 @@ export class Syncer {
       totalDone += r.added;
       missingBy.set(f.path, r.remaining);
       if (r.remaining > 0) more = true;
+      // Someone's waiting for new mail: the inbox goes before the remaining folders.
+      const inbox = this.asked.length ? folders.find((x) => x.path.toUpperCase() === 'INBOX') : undefined;
+      if (inbox) totalDone += (await this.syncFolder(client, acct, inbox.path, false, () => {})).added;
     }
     if (!more && getMeta(this.db, this.mk('first_download_done')) !== '1') {
       setMeta(this.db, this.mk('first_download_done'), '1');
@@ -369,8 +408,15 @@ export class Syncer {
     const imapPath = path;
     path = this.local(imapPath);
     const keepDays = this.settings().keepDays;
+    const wasOpen = !!client.mailbox && client.mailbox.path === imapPath;
     const lock = await client.getMailboxLock(imapPath, { readOnly: false });
+    let asked: (() => void)[] = [];
     try {
+      if (imapPath.toUpperCase() === 'INBOX') {
+        asked = this.asked.splice(0);
+        // Already open from waiting on it: select it again for a fresh view.
+        if (wasOpen) await client.mailboxOpen(imapPath);
+      }
       const mb = client.mailbox;
       if (!mb) return { added: 0, remaining: 0 };
       const uidvalidity = Number(mb.uidValidity);
@@ -457,15 +503,18 @@ export class Syncer {
         applyFilingRules(this.db, chunkIds);
         progress(added, missing.length - added);
       }
+      if (isInbox && firstDone && newInbox.length) this.notify(newInbox);
+      for (const done of asked.splice(0)) done();
       if (refreshFlags && local.size) await this.refreshFlags(client, path, uidvalidity, since ? `${Math.min(...local)}:*` : '1:*');
       const localCount = (this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE folder = ?').get(path) as { n: number }).n;
       this.db
         .prepare('UPDATE folders SET uidvalidity = ?, last_sync = ?, server_count = ?, local_count = ? WHERE path = ?')
         .run(uidvalidity, Date.now(), serverUids.length, localCount, path);
       if (missing.length <= take.length) setMeta(this.db, `done:${path}`, '1');
-      if (isInbox && firstDone && newInbox.length) this.notify(newInbox);
       return { added, remaining: missing.length - take.length };
     } finally {
+      // Didn't get that far (the connection dropped): the next look answers them.
+      this.asked.unshift(...asked);
       lock.release();
     }
   }

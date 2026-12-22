@@ -211,6 +211,9 @@ mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 4px; pa
 .empty-art { width: 92px; height: 92px; border-radius: 30px; background: var(--ink-soft); display: grid; place-items: center; margin-bottom: 14px; color: var(--accent); box-shadow: inset 0 0 0 1px rgba(154, 140, 255, 0.2); }
 .empty h3 { margin: 0; color: var(--text); font-family: var(--serif); font-size: 22px; font-weight: 600; }
 .more-loader { display: grid; place-items: center; padding: 24px; color: var(--text-3); }
+/* Pulling the list down to check for new mail. */
+.pull { display: flex; align-items: center; justify-content: center; overflow: hidden; color: var(--accent); }
+.pull.settle { transition: height 0.2s ease-out; }
 .spin { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

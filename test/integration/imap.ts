@@ -75,7 +75,41 @@ await admin.messageDelete('1:5');
 syncer.wake();
 await until('expunged at the provider -> removed here', () => (db.prepare("SELECT COUNT(*) AS n FROM messages WHERE folder = 'INBOX'").get() as { n: number }).n === 56, 15000);
 
+// Asked to check: the mail is here when it answers.
+await admin.append('INBOX', msg(201, ' (asked)'));
+await syncer.checkNow();
+assert.equal(arrived.length, 2, 'checkNow answers after the new mail is in');
+console.log('ok: checkNow');
 syncer.stop();
+
+// A provider that never announces new mail (no IDLE here), and that drops the connection.
+const db2 = openDb(join(dir, 'data2'));
+const arrived2: number[] = [];
+const log2: string[] = [];
+const quiet = new Syncer(db2, {
+  accountFile: acctFile,
+  connect: { port: 31993, secure: true, tlsRejectUnauthorized: false, disableAutoIdle: true },
+  timing: { steadyMs: 0 },
+  onNewMail: (ids) => arrived2.push(...ids),
+  log: (m) => (log2.push(m), console.log('  quiet:', m)),
+});
+quiet.run();
+const idle = () => quiet.status.state === 'idle';
+await until('second first download', () => idle() && list(db2, { view: 'inbox', limit: 200 }).items.length === 57);
+await new Promise((r) => setTimeout(r, 2500));
+await admin.append('INBOX', msg(202, ' (unannounced)'));
+await new Promise((r) => setTimeout(r, 2000));
+assert.equal(arrived2.length, 0, 'no polling of our own');
+await quiet.checkNow();
+assert.equal(arrived2.length, 1, 'unannounced mail comes when asked for');
+await until('waiting again', idle);
+(quiet as unknown as { client: ImapFlow }).client.close();
+await until('reconnected after a drop', () => log2.filter((m) => m.startsWith('connected')).length === 2 && idle(), 8000);
+await admin.append('INBOX', msg(203, ' (after the drop)'));
+await quiet.checkNow();
+assert.equal(arrived2.length, 2, 'new mail after a drop');
+quiet.stop();
+
 await admin.logout();
 console.log('all good');
 process.exit(0);

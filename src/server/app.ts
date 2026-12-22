@@ -85,9 +85,9 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     });
   });
 
-  app.post('/api/sync', (c) => {
-    opts.accounts?.wake();
-    return c.json({ ok: true });
+  /** Looks for new mail now, and answers once it's here (`checked: false`: the provider didn't answer in time). */
+  app.post('/api/sync', async (c) => {
+    return c.json({ ok: true, checked: (await opts.accounts?.checkNow()) ?? true });
   });
 
   /** An account's settings: keep the last N days (null = everything), notifications, which folders. */
