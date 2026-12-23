@@ -9,6 +9,7 @@ import { checkToken, listClients, redeem, removeClient } from './clients.ts';
 import { senderReport } from './sender.ts';
 import { SPAM_THRESHOLD, applyFilingRulesWith, applySpamRules, listRules, ruleWhere, trainingSize, type Rule } from './spam.ts';
 import { parseMessage, readSource, realAttachments } from './ingest.ts';
+import { opensInTab } from '../shared/attachments.ts';
 import { remoteImages, renderHtml, withInlineImages } from './render.ts';
 import { smtpSend, type Outgoing, type Sender } from './send.ts';
 import { subscribe, unsubscribe, vapidKeys } from './push.ts';
@@ -146,9 +147,11 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     const a = email.attachments[n];
     if (!a) return c.text('not found', 404);
     const name = (a.filename ?? 'attachment').replace(/["\\\r\n]/g, '_');
+    const type = a.mimeType || 'application/octet-stream';
+    const inline = !!c.req.query('inline') && opensInTab(type);
     return c.body(new Uint8Array(a.content as ArrayBuffer), 200, {
-      'Content-Type': a.mimeType || 'application/octet-stream',
-      'Content-Disposition': `${c.req.query('inline') ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(a.filename ?? 'attachment')}`,
+      'Content-Type': c.req.query('inline') && !inline ? 'application/octet-stream' : type,
+      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(a.filename ?? 'attachment')}`,
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
     });

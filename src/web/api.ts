@@ -1,5 +1,7 @@
 // Talking to the server. The device token is kept in localStorage (pairing gives it once).
 
+import { opensInTab } from '../shared/attachments.ts';
+
 export interface Address {
   name: string;
   addr: string;
@@ -181,18 +183,20 @@ export const getHtml = (id: number, images: boolean) => api<string>(`/api/messag
 export const doAction = (ids: number[], action: Action, label?: number) => post<{ changed: number; items: Item[] }>('/api/actions', { ids, action, label });
 export const getStatus = (account = 'all') => api<Status>(`/api/status?account=${encodeURIComponent(account)}`);
 
-/** Downloads an attachment with the token and opens or saves it. */
+/** Downloads an attachment with the token, then opens it in a tab if that's safe, or saves it. */
 export async function openAttachment(id: number, index: number, filename: string, mime: string): Promise<void> {
-  const res = await fetch(`/api/messages/${id}/attachments/${index}${mime.startsWith('image/') || mime === 'application/pdf' ? '?inline=1' : ''}`, {
+  const opens = opensInTab(mime);
+  const res = await fetch(`/api/messages/${id}/attachments/${index}${opens ? '?inline=1' : ''}`, {
     headers: { Authorization: `Bearer ${token()}` },
   });
   if (!res.ok) throw new Error('Could not download it.');
-  const blob = await res.blob();
+  // A tab shows it as the type checked above, whatever the answer says it is.
+  const blob = opens ? new Blob([await res.arrayBuffer()], { type: mime }) : await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  if (!(mime.startsWith('image/') || mime === 'application/pdf')) a.download = filename;
-  else a.target = '_blank';
+  if (opens) a.target = '_blank';
+  else a.download = filename;
   a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
