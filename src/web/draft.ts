@@ -51,7 +51,8 @@ export class DraftSaver {
   /** Whether there may be anything on the server. */
   private there: boolean;
   private kept = '';
-  private over = false;
+  /** Dropped: sent or discarded. */
+  over = false;
   private last: Promise<void> = Promise.resolve();
 
   constructor(draft: Pick<Draft, 'id' | 'updatedAt'>, window: string) {

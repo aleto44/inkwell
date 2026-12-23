@@ -111,6 +111,7 @@ export function Compose(props: ComposeProps) {
     try {
       const now = () => withTyped(latest.current.d, latest.current.typed).draft;
       await saver.save(now);
+      if (saver.over) return; // discarded while it was being saved
       props.onClose({ as: 'saved', draft: saver.listed(now()), withoutFiles: files.length > 0 });
     } catch (e) {
       // Closing it now would lose what you wrote.
@@ -205,7 +206,8 @@ export function Compose(props: ComposeProps) {
           <Trash2 size={19} />
         </button>
       </div>
-      <div className="compose-scroll">
+      {/* What's typed while it's being sent wouldn't be in it, and would be gone with the window. */}
+      <div className="compose-scroll" inert={sending}>
         {props.accounts.length > 1 && (
           <div className="cfield">
             <span>From</span>
@@ -251,7 +253,7 @@ export function Compose(props: ComposeProps) {
         )}
       </div>
       <div className="compose-foot">
-        <button className="icon-btn" onClick={() => fileRef.current?.click()} title="Attach">
+        <button className="icon-btn" onClick={() => fileRef.current?.click()} title="Attach" disabled={sending}>
           <Paperclip size={20} />
         </button>
         <input
