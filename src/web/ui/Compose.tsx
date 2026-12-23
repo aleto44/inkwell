@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Loader2, Paperclip, SendHorizontal, Trash2, X } from 'lucide-react';
 import { api, type AccountInfo, type Address } from '../api.ts';
+import { NOTHING_TYPED, addAddress, typedAddress, withTyped, type Typed } from '../draft.ts';
 import { Avatar, FileIcon } from './bits.tsx';
 import { bytes, displayName } from '../util.ts';
 
@@ -22,6 +23,7 @@ export interface Draft {
 
 export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose: (result: 'sent' | 'saved' | 'discarded') => void; onError: (msg: string) => void }) {
   const [d, setD] = useState<Draft>(props.draft);
+  const [typed, setTyped] = useState<Typed>(NOTHING_TYPED);
   const [files, setFiles] = useState<File[]>([]);
   const [showCc, setShowCc] = useState(props.draft.cc.length > 0 || props.draft.bcc.length > 0);
   const [sending, setSending] = useState(false);
@@ -57,9 +59,19 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
     setD((x) => ({ ...x, ...patch }));
   };
 
-  const empty = !d.text.trim() && !d.subject.trim() && !d.to.length && !files.length;
+  /** Puts addresses that are still being typed on the draft: tapping Send or ✕ doesn't wait for them. */
+  const commitTyped = () => {
+    const r = withTyped(d, typed);
+    if (r.draft !== d) {
+      set(r.draft);
+      setTyped(r.left);
+    }
+    return r;
+  };
 
   const close = async () => {
+    const d = commitTyped().draft;
+    const empty = !d.text.trim() && !d.subject.trim() && !d.to.length && !d.cc.length && !d.bcc.length && !files.length;
     if (empty || !dirty.current) {
       if (dirty.current) await api(`/api/drafts/${d.id}`, { method: 'DELETE' }).catch(() => {});
       props.onClose('discarded');
@@ -75,6 +87,9 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
   };
 
   const send = async () => {
+    const { draft: d, left } = commitTyped();
+    const unclear = (left.to || left.cc || left.bcc).trim();
+    if (unclear) return props.onError(`"${unclear}" isn't an email address.`);
     if (!d.to.length && !d.cc.length && !d.bcc.length) return props.onError('Add someone to send it to.');
     setSending(true);
     const form = new FormData();
@@ -133,15 +148,15 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
             </select>
           </div>
         )}
-        <Recipients label="To" list={d.to} onChange={(to) => set({ to })} autoFocus={!d.to.length}>
+        <Recipients label="To" list={d.to} onChange={(to) => set({ to })} text={typed.to} onText={(to) => setTyped((t) => ({ ...t, to }))} autoFocus={!d.to.length}>
           {!showCc && (
             <button className="icon-btn" style={{ width: 32, height: 32 }} onClick={() => setShowCc(true)} title="Cc and Bcc">
               <ChevronDown size={18} />
             </button>
           )}
         </Recipients>
-        {showCc && <Recipients label="Cc" list={d.cc} onChange={(cc) => set({ cc })} />}
-        {showCc && <Recipients label="Bcc" list={d.bcc} onChange={(bcc) => set({ bcc })} />}
+        {showCc && <Recipients label="Cc" list={d.cc} onChange={(cc) => set({ cc })} text={typed.cc} onText={(cc) => setTyped((t) => ({ ...t, cc }))} />}
+        {showCc && <Recipients label="Bcc" list={d.bcc} onChange={(bcc) => set({ bcc })} text={typed.bcc} onText={(bcc) => setTyped((t) => ({ ...t, bcc }))} />}
         <div className="cfield">
           <span>Subject</span>
           <input value={d.subject} onChange={(e) => set({ subject: e.target.value })} placeholder="" />
@@ -190,8 +205,19 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
   );
 }
 
-function Recipients(props: { label: string; list: Address[]; onChange: (l: Address[]) => void; autoFocus?: boolean; children?: React.ReactNode }) {
-  const [q, setQ] = useState('');
+interface RecipientsProps {
+  label: string;
+  list: Address[];
+  onChange: (l: Address[]) => void;
+  /** What's typed and not on the list yet. */
+  text: string;
+  onText: (t: string) => void;
+  autoFocus?: boolean;
+  children?: React.ReactNode;
+}
+
+function Recipients(props: RecipientsProps) {
+  const { text: q, onText: setQ } = props;
   const [sugg, setSugg] = useState<Address[]>([]);
   const [hl, setHl] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -212,15 +238,17 @@ function Recipients(props: { label: string; list: Address[]; onChange: (l: Addre
   }, [q, props.list]);
 
   const add = (a: Address) => {
-    props.onChange([...props.list, a]);
+    props.onChange(addAddress(props.list, a));
     setQ('');
     setSugg([]);
-    inputRef.current?.focus();
   };
   const commitTyped = () => {
-    const t = q.trim().replace(/[,;]$/, '');
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t)) add({ name: '', addr: t.toLowerCase() });
+    const a = typedAddress(q);
+    if (a) add(a);
   };
+  // Leaving the field adds what was typed, a moment later; the cursor stays where you went.
+  const leave = useRef(commitTyped);
+  leave.current = commitTyped;
 
   return (
     <div className="cfield">
@@ -246,8 +274,8 @@ function Recipients(props: { label: string; list: Address[]; onChange: (l: Addre
             const v = e.target.value;
             if (/[,;\s]$/.test(v) && /@/.test(v)) {
               setQ(v);
-              const t = v.trim().replace(/[,;]$/, '');
-              if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t)) return add({ name: '', addr: t.toLowerCase() });
+              const a = typedAddress(v);
+              if (a) return add(a);
             }
             setQ(v);
           }}
@@ -259,7 +287,7 @@ function Recipients(props: { label: string; list: Address[]; onChange: (l: Addre
               else if (q.trim()) (e.preventDefault(), commitTyped());
             } else if (e.key === 'Backspace' && !q && props.list.length) props.onChange(props.list.slice(0, -1));
           }}
-          onBlur={() => setTimeout(() => (commitTyped(), setSugg([])), 150)}
+          onBlur={() => setTimeout(() => (leave.current(), setSugg([])), 150)}
         />
       </div>
       {props.children}

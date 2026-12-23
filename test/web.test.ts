@@ -10,6 +10,7 @@ import { parseMessage, storeMessage } from '../src/server/ingest.ts';
 import { createApp } from '../src/server/app.ts';
 import { addClient } from '../src/server/clients.ts';
 import { openAttachment } from '../src/web/api.ts';
+import { NOTHING_TYPED, withTyped } from '../src/web/draft.ts';
 
 const stub = (name: string, value: unknown) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 
@@ -57,4 +58,19 @@ test('attachments: only pictures and PDFs open in a tab; an SVG, which can hold 
   assert.deepEqual(await asked(0), ['application/octet-stream', 'attachment']);
   assert.deepEqual(await asked(3), ['application/octet-stream', 'attachment']);
   assert.deepEqual(await asked(5), ['image/png', 'inline']);
+});
+
+const draft = (o: object = {}) => ({ id: 'draft-0001', to: [], cc: [], bcc: [], subject: '', text: '', ...o });
+const alice = { name: 'Alice', addr: 'alice@example.org' };
+
+test('writing: an address still being typed is on the message, and anything else typed there is pointed out', () => {
+  const d = draft({ to: [alice] });
+  const { draft: sent, left } = withTyped(d, { to: ' Bob@example.org', cc: 'carol@example.org;', bcc: '' });
+  assert.deepEqual(sent.to.map((a) => a.addr), ['alice@example.org', 'bob@example.org']);
+  assert.deepEqual(sent.cc.map((a) => a.addr), ['carol@example.org']);
+  assert.deepEqual(left, NOTHING_TYPED);
+  assert.deepEqual(d.to, [alice], 'the draft on screen is only replaced, not changed');
+  assert.deepEqual(withTyped(d, { ...NOTHING_TYPED, to: 'ALICE@example.org' }).draft.to, [alice], 'nobody twice');
+  assert.deepEqual(withTyped(d, { to: 'bob@example.org', cc: 'dan@example', bcc: ', ' }).left, { to: '', cc: 'dan@example', bcc: '' }, "half an address isn't dropped");
+  assert.equal(withTyped(d, NOTHING_TYPED).draft, d);
 });
