@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Inkwell's image. On laptop-server it's built by deploy/auto-deploy.sh from the commit on main.
+# Inkwell's image. On the author's server it's built from the commit on main (docs/deployment.md).
 
 # 0. The server's own packages only. Cached until package-lock.json changes, so deploys never have
 #    to delete the build tools (`npm prune` took 6 minutes of every deploy on this disk).

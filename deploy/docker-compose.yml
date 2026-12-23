@@ -1,15 +1,10 @@
-# Inkwell on laptop-server (/srv/services/inkwell). Deployed by deploy/auto-deploy.sh from main,
-# which puts the commit's source in ./src and its version in ./.env.
+# Inkwell on the author's server. A deploy builds the image, installs this file and puts the version in ./.env
+# (docs/deployment.md).
 #
 # Devices open https://<this machine's Tailscale name>:6443 (tailscale serve on the host, 6443 ->
 # 127.0.0.1:8785). The port is published on localhost only, so Tailscale is the only way in.
 services:
   inkwell:
-    build:
-      context: ./src
-      dockerfile: deploy/Dockerfile
-      args:
-        INKWELL_UI: ${INKWELL_UI:-dev}
     image: inkwell:local
     container_name: inkwell
     restart: unless-stopped
