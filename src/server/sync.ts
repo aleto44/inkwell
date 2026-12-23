@@ -432,7 +432,16 @@ export class Syncer {
       if (isInbox) this.inboxSeen = `${mb.uidNext}:${mb.exists}`;
       // With "keep the last N days", only those are asked for; older ones here leave below.
       const since = keepDays ? new Date(Date.now() - keepDays * 86_400_000) : null;
-      const serverUids = mb.exists ? ((await client.search(since ? { since } : { all: true }, { uid: true })) || []) : [];
+      const found = mb.exists ? await client.search(since ? { since } : { all: true }, { uid: true }) : [];
+      // Refused ("try again later"), or no messages in a folder that has some: that isn't an empty folder, so
+      // nothing here may be deleted for it. Without the inbox the round has failed; another folder waits for the next.
+      if (!found || (!found.length && !since && mb.exists)) {
+        const problem = `${imapPath}: the provider didn't say which messages it has`;
+        if (imapPath.toUpperCase() === 'INBOX') throw new Error(problem);
+        this.log(`${problem}; skipping it this round`);
+        return { added: 0, remaining: 0 };
+      }
+      const serverUids = found;
       const local = new Set(
         (this.db.prepare('SELECT uid FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
       );
