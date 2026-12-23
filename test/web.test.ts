@@ -1,6 +1,6 @@
 // The app's side, without a browser: what it needs from one is stood in for here.
 
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { parseMessage, storeMessage } from '../src/server/ingest.ts';
 import { createApp } from '../src/server/app.ts';
 import { addClient } from '../src/server/clients.ts';
 import { openAttachment } from '../src/web/api.ts';
-import { DraftSaver, NOTHING_TYPED, withTyped } from '../src/web/draft.ts';
+import { DraftSaver, NOTHING_TYPED, chosenAddress, withTyped } from '../src/web/draft.ts';
 import { holdReload, reloadWhenFree } from '../src/web/update.ts';
 
 const stub = (name: string, value: unknown) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -76,6 +76,17 @@ test('writing: an address still being typed is on the message, and anything else
   assert.equal(withTyped(d, NOTHING_TYPED).draft, d);
 });
 
+test('writing: Enter takes the address typed in full, not a suggestion that looks like it', () => {
+  const joann = { name: 'Jo Ann', addr: 'joann@example.org' };
+  const ann = { name: 'Ann', addr: 'ann@example.org' };
+  assert.deepEqual(chosenAddress('ann@example.org', [joann], null), { name: '', addr: 'ann@example.org' });
+  assert.deepEqual(chosenAddress('ann@example.org', [joann, ann], null), ann, 'with the name it is known by');
+  assert.deepEqual(chosenAddress('ann@example.org', [joann, ann], 0), joann, 'the arrow keys went there');
+  assert.deepEqual(chosenAddress('ann', [joann, ann], null), joann, 'not a whole address yet: the first suggestion');
+  assert.equal(chosenAddress('ann', [], null), null);
+  assert.deepEqual(chosenAddress('<ann@example.org>', [], null), { name: '', addr: 'ann@example.org' });
+});
+
 test('writing: a draft counts as saved only once the server has it, newest version last', async (t) => {
   const db = openDb(mkdtempSync(join(tmpdir(), 'inkwell-test-')));
   const app = createApp(db);
@@ -93,7 +104,7 @@ test('writing: a draft counts as saved only once the server has it, newest versi
   });
   const kept = () => (db.prepare('SELECT data FROM st.drafts').all() as { data: string }[]).map((r) => JSON.parse(r.data).text);
 
-  const saver = new DraftSaver();
+  const saver = new DraftSaver(draft(), 'window-1');
   let d = draft({ text: 'Dear Alice' });
   await assert.rejects(saver.save(() => d), /Failed to fetch/);
   trouble = 'full';
@@ -118,6 +129,80 @@ test('writing: a draft counts as saved only once the server has it, newest versi
   go();
   await Promise.all([first, second]);
   assert.deepEqual(kept(), ['Dear Alice, how are you']);
+});
+
+/** The server, with the page's requests going straight to it; `hold` keeps the next answers back until it's done. */
+function draftServer(t: TestContext) {
+  const db = openDb(mkdtempSync(join(tmpdir(), 'inkwell-test-')));
+  const app = createApp(db);
+  const token = addClient(db, 'test');
+  stub('localStorage', { getItem: () => token });
+  const server = { hold: Promise.resolve(), requests: 0 };
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    server.requests++;
+    await server.hold;
+    return app.request(path, init);
+  });
+  const list = async () => ((await (await app.request('/api/drafts', { headers: { Authorization: `Bearer ${token}` } })).json()) as { id: string; text: string; updatedAt: number }[]);
+  return { server, list, texts: async () => (await list()).map((d) => d.text).sort() };
+}
+
+test('writing: a message that was sent or discarded does not come back as a draft', async (t) => {
+  const { server, texts } = draftServer(t);
+  const d = draft({ text: 'Dear Alice' });
+  const saver = new DraftSaver(d, 'window-1');
+  let go = () => {};
+  server.hold = new Promise((r) => (go = r));
+  const saving = saver.save(() => d);
+  const gone = saver.drop();
+  const late = saver.save(() => draft({ text: 'Dear Alice, too late' }));
+  go();
+  await Promise.all([saving, gone, late]);
+  assert.deepEqual(await texts(), []);
+  server.requests = 0;
+  await new DraftSaver(draft(), 'window-2').drop();
+  assert.equal(server.requests, 0, 'never saved: nothing to delete');
+});
+
+test('writing: an older copy of a draft never replaces or deletes a newer one', async (t) => {
+  const { list, texts } = draftServer(t);
+  const save = (saver: DraftSaver, text: string) => saver.save(() => draft({ text }));
+  const phone = new DraftSaver(draft(), 'phone');
+  await save(phone, 'one');
+  const [listed] = await list();
+  const desktop = new DraftSaver(listed, 'desktop');
+  await save(desktop, 'one, and more from the desktop');
+  await save(desktop, 'one, and even more from the desktop');
+  await new DraftSaver(listed, 'tablet').drop();
+  assert.deepEqual(await texts(), ['one, and even more from the desktop'], 'discarding an old copy');
+  await save(phone, 'one, on the phone');
+  assert.deepEqual(await texts(), ['one, and even more from the desktop', 'one, on the phone'], 'both are kept');
+  await save(phone, 'one, still on the phone');
+  await save(desktop, 'desktop again');
+  assert.deepEqual(await texts(), ['desktop again', 'one, still on the phone'], 'and each goes on with its own');
+  await phone.drop();
+  assert.deepEqual(await texts(), ['desktop again']);
+});
+
+test('writing: a save whose answer was lost, and a draft that may be gone, are simply saved again', async (t) => {
+  const { texts } = draftServer(t);
+  const real = globalThis.fetch;
+  let lose = true;
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    const r = await real(path, init);
+    if (lose) throw new TypeError('Failed to fetch');
+    return r;
+  });
+  const saver = new DraftSaver(draft(), 'window-1');
+  await assert.rejects(saver.save(() => draft({ text: 'one' })));
+  lose = false;
+  await saver.save(() => draft({ text: 'one two' }));
+  assert.deepEqual(await texts(), ['one two'], 'not taken for somebody else’s');
+  await new DraftSaver({ id: 'draft-0001', updatedAt: 1 }, 'window-1').drop(); // what the server does when it sends
+  assert.deepEqual(await texts(), []);
+  saver.unsure();
+  await saver.save(() => draft({ text: 'one two' }));
+  assert.deepEqual(await texts(), ['one two'], '"Saved to drafts" is true again');
 });
 
 test('a new version of the app never reloads the page under a message being written', () => {

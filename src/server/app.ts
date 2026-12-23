@@ -1,6 +1,7 @@
 // The HTTP API. Everything under /api needs a device token (Authorization: Bearer ...), except
 // /api/ping (health check), /api/version and /api/pair.
 
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import type { DB } from './db.ts';
 import { getMeta } from './db.ts';
@@ -11,7 +12,7 @@ import { SPAM_THRESHOLD, applyFilingRulesWith, applySpamRules, listRules, ruleWh
 import { parseMessage, readSource, realAttachments } from './ingest.ts';
 import { opensInTab } from '../shared/attachments.ts';
 import { remoteImages, renderHtml, withInlineImages } from './render.ts';
-import { smtpSend, type Outgoing, type Sender } from './send.ts';
+import { isAddress, readRecipients, smtpSend, type Outgoing, type Sender } from './send.ts';
 import { subscribe, unsubscribe, vapidKeys } from './push.ts';
 import type { Accounts } from './accounts.ts';
 import { ACCOUNT_ID } from './accounts.ts';
@@ -288,8 +289,19 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
   // ── Drafts ──
   app.get('/api/drafts', (c) => {
     const rows = db.prepare('SELECT id, data, updated_at FROM st.drafts ORDER BY updated_at DESC').all() as { id: string; data: string; updated_at: number }[];
-    return c.json(rows.map((r) => ({ id: r.id, updatedAt: r.updated_at, ...JSON.parse(r.data) })));
+    return c.json(rows.map((r) => ({ ...JSON.parse(r.data), id: r.id, updatedAt: r.updated_at })));
   });
+
+  /**
+   * Whether another window has saved a draft since the version (`base`, its updatedAt) this one started from. Then this
+   * one may not replace or delete it. The same window may always go on: it doesn't know the version of a save whose
+   * answer got lost. A page from before this sends no base, and may do anything.
+   */
+  const changedElsewhere = (id: string, base: unknown, window: unknown): boolean => {
+    if (base == null) return false;
+    const now = db.prepare('SELECT data, updated_at FROM st.drafts WHERE id = ?').get(id) as { data: string; updated_at: number } | undefined;
+    return !!now && now.updated_at !== Number(base) && JSON.parse(now.data).window !== window;
+  };
 
   app.put('/api/drafts/:id', async (c) => {
     const id = c.req.param('id');
@@ -298,31 +310,36 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     if (!data || typeof data !== 'object') return c.json({ error: 'bad draft' }, 400);
     const json = JSON.stringify(data);
     if (json.length > 1_000_000) return c.json({ error: 'too big' }, 413);
+    if (changedElsewhere(id, c.req.query('base'), data.window)) return c.json({ error: 'It was changed somewhere else.' }, 409);
+    const updatedAt = Date.now();
     db.prepare('INSERT INTO st.drafts (id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at').run(
       id,
       json,
-      Date.now(),
+      updatedAt,
     );
-    return c.json({ ok: true });
+    return c.json({ ok: true, updatedAt });
   });
 
   app.delete('/api/drafts/:id', (c) => {
-    db.prepare('DELETE FROM st.drafts WHERE id = ?').run(c.req.param('id'));
+    const id = c.req.param('id');
+    if (!changedElsewhere(id, c.req.query('base'), c.req.query('window'))) db.prepare('DELETE FROM st.drafts WHERE id = ?').run(id);
     return c.body(null, 204);
   });
 
   // ── Sending ──
+  /**
+   * What each compose window sent, so that the same message asked for again (a double tap, or Send once more because the
+   * answer got lost) gets the first answer instead of going out twice. Changed in any way, it's a new message.
+   * Only in memory: if the server restarts between the two, it can't know, and the message goes out again.
+   */
+  const sends = new Map<string, ReturnType<Sender>>();
+  const REMEMBER_SENDS = 500;
   app.post('/api/send', async (c) => {
     const form = await c.req.formData().catch(() => null);
     if (!form) return c.json({ error: 'expected a form' }, 400);
     const accountId = String(form.get('account') || 'main');
     const acct = opts.accounts?.account(accountId);
     if (!acct) return c.json({ error: 'That mail account is not set up.' }, 409);
-    const list = (k: string) =>
-      String(form.get(k) ?? '')
-        .split(/[,;\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
     const files = form.getAll('file').filter((f): f is File => typeof f !== 'string');
     let total = 0;
     const attachments: Outgoing['attachments'] = [];
@@ -348,36 +365,63 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
         if (total > MAX_UPLOAD) return c.json({ error: 'Attachments can be 25 MB in all.' }, 413);
       }
     }
+    const people = (k: string) => readRecipients(String(form.get(k) ?? ''));
     const msg: Outgoing = {
-      to: list('to'),
-      cc: list('cc'),
-      bcc: list('bcc'),
+      to: people('to'),
+      cc: people('cc'),
+      bcc: people('bcc'),
       subject: String(form.get('subject') ?? ''),
       text: String(form.get('text') ?? ''),
       inReplyTo: (form.get('inReplyTo') as string) || null,
       references: (form.get('references') as string) || null,
       attachments,
     };
-    if (!msg.to.length && !msg.cc.length && !msg.bcc.length) return c.json({ error: 'Who is it to?' }, 400);
-    const bad = [...msg.to, ...msg.cc, ...msg.bcc].find((a) => !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(a.replace(/^.*<([^>]+)>$/, '$1')));
-    if (bad) return c.json({ error: `"${bad}" isn't an email address.` }, 400);
-    try {
+    const everyone = [...msg.to, ...msg.cc, ...msg.bcc];
+    if (!everyone.length) return c.json({ error: 'Who is it to?' }, 400);
+    const bad = everyone.find((a) => !isAddress(a.address));
+    if (bad) return c.json({ error: `"${bad.address}" isn't an email address.` }, 400);
+    const draft = form.get('draftId');
+    const replyTo = Number(form.get('replyToId'));
+    const sendOnce = async () => {
       const res = await send(acct, msg);
-      const replyTo = Number(form.get('replyToId'));
-      if (replyTo) {
-        const r = db.prepare('SELECT folder, uidvalidity, uid FROM messages WHERE id = ?').get(replyTo) as { folder: string; uidvalidity: number; uid: number } | undefined;
+      // It's out: whatever goes wrong from here on, the answer mustn't be "not sent".
+      try {
+        const r = replyTo
+          ? (db.prepare('SELECT folder, uidvalidity, uid FROM messages WHERE id = ?').get(replyTo) as { folder: string; uidvalidity: number; uid: number } | undefined)
+          : undefined;
         if (r) {
           db.prepare('UPDATE messages SET answered = 1 WHERE id = ?').run(replyTo);
           db.prepare('INSERT INTO pending (folder, uidvalidity, uid, flag, value, created_at) VALUES (?, ?, ?, ?, 1, ?)').run(r.folder, r.uidvalidity, r.uid, '\\Answered', Date.now());
         }
-      }
-      const draft = form.get('draftId');
-      if (typeof draft === 'string') db.prepare('DELETE FROM st.drafts WHERE id = ?').run(draft);
-      for (const a of [...msg.to, ...msg.cc, ...msg.bcc]) {
-        const addr = a.replace(/^.*<([^>]+)>$/, '$1').toLowerCase();
-        db.prepare(`INSERT INTO contacts (addr, score, last) VALUES (?, 5, ?) ON CONFLICT (addr) DO UPDATE SET score = score + 5, last = excluded.last`).run(addr, Date.now());
+        for (const { address } of everyone) {
+          db.prepare(`INSERT INTO contacts (addr, score, last) VALUES (?, 5, ?) ON CONFLICT (addr) DO UPDATE SET score = score + 5, last = excluded.last`).run(address.toLowerCase(), Date.now());
+        }
+      } catch (e) {
+        console.error('after sending:', e);
       }
       setTimeout(() => opts.accounts?.wake(accountId), 3000);
+      return res;
+    };
+    let sending: ReturnType<Sender>;
+    if (typeof draft === 'string' && draft) {
+      const hash = createHash('sha256').update(JSON.stringify([draft, accountId, { ...msg, attachments: attachments.map((a) => [a.filename, a.contentType, a.content.length]) }]));
+      for (const a of attachments) hash.update(a.content);
+      const key = hash.digest('hex');
+      const before = sends.get(key);
+      sending = before ?? sendOnce();
+      if (!before) {
+        sends.set(key, sending);
+        sending.catch(() => sends.delete(key)); // it didn't go out: trying again is right
+        if (sends.size > REMEMBER_SENDS) sends.delete(sends.keys().next().value!);
+      }
+    } else sending = sendOnce();
+    try {
+      const res = await sending;
+      try {
+        if (typeof draft === 'string' && !changedElsewhere(draft, form.get('draftBase'), form.get('window'))) db.prepare('DELETE FROM st.drafts WHERE id = ?').run(draft);
+      } catch (e) {
+        console.error('after sending:', e);
+      }
       return c.json({ ok: true, messageId: res.messageId });
     } catch (e) {
       return c.json({ error: `Not sent: ${(e as Error).message}` }, 502);

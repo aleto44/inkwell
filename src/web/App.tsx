@@ -374,7 +374,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
 
   const openDraft = (d: Draft) => {
     // On a phone the message takes over the sheet's history entry: Back then goes to the list, not to the sheet.
-    if (!wide) history.replaceState({ ...history.state, sheet: undefined, compose: d.id }, '');
+    if (!wide) history.replaceState({ ...history.state, sheet: undefined, compose: 'next' }, '');
     setDraftsOpen(false);
     setCompose(d);
   };
@@ -444,7 +444,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
       onAccount={(id) => (setDrawer(false), switchAccount(id))}
       onView={goView}
       onCompose={() => (setDrawer(false), setCompose({ id: uid(), account: fromAccount(), to: [], cc: [], bcc: [], subject: '', text: '' }))}
-      onDrafts={() => (setDrawer(false), setDraftsOpen(true))}
+      onDrafts={() => (setDrawer(false), loadDrafts(), setDraftsOpen(true))}
       onFilters={() => {
         setDrawer(false);
         setOpenId(null);
@@ -599,10 +599,15 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
           onError={(m) => showToast(m)}
           onClose={(r) => {
             setCompose(null);
-            loadDrafts();
-            if (r === 'sent') showToast('Sent ✨');
-            if (r === 'saved') showToast('Saved to drafts');
-            if (r === 'saved-without-files') showToast('Saved to drafts, without the attachments');
+            if (r.as === 'saved') {
+              // In the list right away, also when the connection drops before it can be loaded again.
+              setDrafts((l) => [r.draft, ...l.filter((d) => d.id !== r.draft.id)]);
+              loadDrafts();
+              showToast(`Saved to drafts${r.withoutFiles ? ', without the attachments' : ''}`);
+              return;
+            }
+            (r.gone ?? Promise.resolve()).catch(() => {}).then(loadDrafts);
+            if (r.as === 'sent') showToast('Sent ✨');
           }}
         />
       )}

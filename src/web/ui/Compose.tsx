@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Loader2, Paperclip, SendHorizontal, Trash2, X } from 'lucide-react';
 import { ApiError, api, type AccountInfo, type Address } from '../api.ts';
-import { DraftSaver, NOTHING_TYPED, addAddress, typedAddress, withTyped, type Typed } from '../draft.ts';
+import { DraftSaver, NOTHING_TYPED, addAddress, chosenAddress, typedAddress, withTyped, type Typed } from '../draft.ts';
 import { Avatar, FileIcon } from './bits.tsx';
-import { bytes, displayName } from '../util.ts';
+import { bytes, displayName, uid } from '../util.ts';
 import { holdReload } from '../update.ts';
 
 export interface Draft {
   id: string;
+  /** Its version, for one that came from the server. */
+  updatedAt?: number;
   /** Which account it's sent from (older drafts: the main one). */
   account?: string;
   to: Address[];
@@ -22,13 +24,15 @@ export interface Draft {
   forwardFiles?: { filename: string; size: number; mimeType: string }[];
 }
 
+/** How a compose window ended. `gone`: done once the draft is off the server. */
+export type Closed = { as: 'sent' | 'discarded'; gone?: Promise<void> } | { as: 'saved'; draft: Draft; withoutFiles: boolean };
+
 interface ComposeProps {
   draft: Draft;
   accounts: AccountInfo[];
   /** It covers the whole screen (phones), so Back closes it. */
   covers: boolean;
-  /** 'saved-without-files': drafts keep the text, not what was attached. */
-  onClose: (result: 'sent' | 'saved' | 'saved-without-files' | 'discarded') => void;
+  onClose: (how: Closed) => void;
   onError: (msg: string) => void;
 }
 
@@ -42,10 +46,13 @@ export function Compose(props: ComposeProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dirty = useRef(false);
-  const [saver] = useState(() => new DraftSaver());
+  /** This window: its history entry and its saves are told apart from another window's on the same draft. */
+  const [me] = useState(uid);
+  const [saver] = useState(() => new DraftSaver(props.draft, me));
   const latest = useRef({ d, typed });
   latest.current = { d, typed };
   const closing = useRef(false);
+  const busy = useRef(false);
 
   // A new version of the app waits until this is closed.
   useEffect(holdReload, []);
@@ -91,19 +98,20 @@ export function Compose(props: ComposeProps) {
   };
 
   const close = async () => {
+    if (busy.current) return props.onError('Still sending…');
     if (closing.current) return;
     closing.current = true;
     const d = commitTyped().draft;
     const empty = !d.text.trim() && !d.subject.trim() && !d.to.length && !d.cc.length && !d.bcc.length && !files.length;
     if (empty || !dirty.current) {
-      if (dirty.current) await api(`/api/drafts/${d.id}`, { method: 'DELETE' }).catch(() => {});
-      props.onClose('discarded');
-      return;
+      if (dirty.current) return drop();
+      return props.onClose({ as: 'discarded' });
     }
     setSaved('saving');
     try {
-      await saver.save(() => withTyped(latest.current.d, latest.current.typed).draft);
-      props.onClose(files.length ? 'saved-without-files' : 'saved');
+      const now = () => withTyped(latest.current.d, latest.current.typed).draft;
+      await saver.save(now);
+      props.onClose({ as: 'saved', draft: saver.listed(now()), withoutFiles: files.length > 0 });
     } catch (e) {
       // Closing it now would lose what you wrote.
       closing.current = false;
@@ -119,11 +127,11 @@ export function Compose(props: ComposeProps) {
   useEffect(() => {
     if (!props.covers) return;
     const state = () => history.state as { compose?: string } | null;
-    const enter = () => history.pushState({ ...state(), compose: d.id }, '', location.href);
-    if (state()?.compose) history.replaceState({ ...state(), compose: d.id }, '', location.href);
+    const enter = () => history.pushState({ ...state(), compose: me }, '', location.href);
+    if (state()?.compose) history.replaceState({ ...state(), compose: me }, '', location.href);
     else enter();
     const pop = () => {
-      if (state()?.compose === d.id) return;
+      if (state()?.compose === me) return;
       // Saving takes a moment and can fail: until it's closed, a second Back mustn't leave the app either.
       enter();
       back.current();
@@ -132,42 +140,48 @@ export function Compose(props: ComposeProps) {
     return () => {
       window.removeEventListener('popstate', pop);
       // Closed: take our history entry back off.
-      if (state()?.compose === d.id) history.back();
+      if (state()?.compose === me) history.back();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const discard = async () => {
-    await api(`/api/drafts/${d.id}`, { method: 'DELETE' }).catch(() => {});
-    props.onClose('discarded');
+  const drop = () => {
+    const gone = saver.drop();
+    props.onClose({ as: 'discarded', gone });
+    gone.catch(() => props.onError("Couldn't delete the draft. No connection?"));
   };
+  const discard = () => (busy.current ? props.onError('Still sending…') : drop());
 
   const send = async () => {
+    if (busy.current) return props.onError('Still sending…');
+    if (closing.current) return;
     const { draft: d, left } = commitTyped();
     const unclear = (left.to || left.cc || left.bcc).trim();
     if (unclear) return props.onError(`"${unclear}" isn't an email address.`);
     if (!d.to.length && !d.cc.length && !d.bcc.length) return props.onError('Add someone to send it to.');
+    busy.current = true;
     setSending(true);
     const form = new FormData();
-    const fmt = (l: Address[]) => l.map((a) => (a.name ? `"${a.name.replace(/"/g, '')}" <${a.addr}>` : a.addr)).join(', ');
-    form.set('to', fmt(d.to));
-    form.set('cc', fmt(d.cc));
-    form.set('bcc', fmt(d.bcc));
+    for (const f of ['to', 'cc', 'bcc'] as const) form.set(f, JSON.stringify(d[f].map(({ name, addr }) => ({ name, addr }))));
     form.set('subject', d.subject);
     form.set('text', d.text);
     if (d.inReplyTo) form.set('inReplyTo', d.inReplyTo);
     if (d.references) form.set('references', d.references);
     if (d.replyToId) form.set('replyToId', String(d.replyToId));
     if (d.forwardId) form.set('forwardId', String(d.forwardId));
-    form.set('draftId', d.id);
+    for (const [k, v] of Object.entries(saver.sending())) form.set(k, v);
     form.set('account', d.account ?? 'main');
     for (const f of files) form.append('file', f, f.name);
     try {
-      await api('/api/send', { method: 'POST', body: form });
-      props.onClose('sent');
+      await api('/api/send', { method: 'POST', body: form, signal: AbortSignal.timeout(5 * 60_000) });
+      const gone = saver.drop();
+      props.onClose({ as: 'sent', gone });
     } catch (e) {
+      busy.current = false;
       setSending(false);
-      props.onError((e as Error).message);
+      saver.unsure();
+      // The server knows a message it has already sent, so asking again is safe.
+      props.onError(e instanceof ApiError ? e.message : 'No answer: it may have been sent. Send again to make sure.');
     }
   };
 
@@ -275,7 +289,8 @@ interface RecipientsProps {
 function Recipients(props: RecipientsProps) {
   const { text: q, onText: setQ } = props;
   const [sugg, setSugg] = useState<Address[]>([]);
-  const [hl, setHl] = useState(0);
+  /** The suggestion the arrow keys went to. */
+  const [at, setAt] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -284,7 +299,7 @@ function Recipients(props: RecipientsProps) {
     let live = true;
     const t = setTimeout(() => {
       api<{ addr: string; name: string }[]>(`/api/contacts?q=${encodeURIComponent(term)}`)
-        .then((r) => live && (setSugg(r.filter((a) => !props.list.some((x) => x.addr === a.addr))), setHl(0)))
+        .then((r) => live && (setSugg(r.filter((a) => !props.list.some((x) => x.addr === a.addr))), setAt(null)))
         .catch(() => {});
     }, 90);
     return () => {
@@ -302,6 +317,8 @@ function Recipients(props: RecipientsProps) {
     const a = typedAddress(q);
     if (a) add(a);
   };
+  // What Enter takes is lit up: with a whole address typed, that's the address and none of the suggestions.
+  const hl = at ?? (typedAddress(q) ? -1 : 0);
   // Leaving the field adds what was typed, a moment later; the cursor stays where you went.
   const leave = useRef(commitTyped);
   leave.current = commitTyped;
@@ -328,6 +345,7 @@ function Recipients(props: RecipientsProps) {
           autoCapitalize="off"
           onChange={(e) => {
             const v = e.target.value;
+            setAt(null);
             if (/[,;\s]$/.test(v) && /@/.test(v)) {
               setQ(v);
               const a = typedAddress(v);
@@ -336,11 +354,13 @@ function Recipients(props: RecipientsProps) {
             setQ(v);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'ArrowDown') (e.preventDefault(), setHl(Math.min(hl + 1, sugg.length - 1)));
-            else if (e.key === 'ArrowUp') (e.preventDefault(), setHl(Math.max(hl - 1, 0)));
+            if (e.key === 'ArrowDown') (e.preventDefault(), sugg.length && setAt(Math.min(hl + 1, sugg.length - 1)));
+            else if (e.key === 'ArrowUp') (e.preventDefault(), sugg.length && setAt(Math.max(hl - 1, 0)));
+            else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) return; // that's Send, and it takes what's typed
             else if (e.key === 'Enter' || e.key === 'Tab') {
-              if (sugg[hl]) (e.preventDefault(), add(sugg[hl]));
-              else if (q.trim()) (e.preventDefault(), commitTyped());
+              const a = chosenAddress(q, sugg, at);
+              if (a || q.trim()) e.preventDefault();
+              if (a) add(a);
             } else if (e.key === 'Backspace' && !q && props.list.length) props.onChange(props.list.slice(0, -1));
           }}
           onBlur={() => setTimeout(() => (leave.current(), setSugg([])), 150)}

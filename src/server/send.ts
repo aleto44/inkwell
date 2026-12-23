@@ -4,10 +4,16 @@
 import nodemailer from 'nodemailer';
 import type { Account } from './sync.ts';
 
+/** Name and address apart, all the way to the mail library: a comma or quote in a name can't turn into another recipient. */
+export interface Recipient {
+  name: string;
+  address: string;
+}
+
 export interface Outgoing {
-  to: string[];
-  cc: string[];
-  bcc: string[];
+  to: Recipient[];
+  cc: Recipient[];
+  bcc: Recipient[];
   subject: string;
   text: string;
   inReplyTo?: string | null;
@@ -16,6 +22,28 @@ export interface Outgoing {
 }
 
 export type Sender = (acct: Account, msg: Outgoing) => Promise<{ messageId: string }>;
+
+const recipient = (name: string, address: string): Recipient => ({ name: name.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim(), address: address.trim() });
+
+/**
+ * A recipient field as the app sends it: a JSON list of {name, addr}. A page from before that (not reloaded yet) sends
+ * `"Name" <address>, ...`, with no quotes inside a name; separators between quotes belong to the name.
+ */
+export function readRecipients(field: string): Recipient[] {
+  if (field.startsWith('[')) {
+    const list = JSON.parse(field) as { name?: unknown; addr?: unknown }[];
+    return list.map((a) => recipient(String(a?.name ?? ''), String(a?.addr ?? '')));
+  }
+  return (field.match(/(?:"[^"]*"|[^",;\n])+/g) ?? [])
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const m = part.match(/^([^]*)<([^<>]*)>$/);
+      return m ? recipient(m[1].replace(/"/g, ''), m[2]) : recipient('', part);
+    });
+}
+
+export const isAddress = (s: string): boolean => /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(s);
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
