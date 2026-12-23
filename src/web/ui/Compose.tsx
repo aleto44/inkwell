@@ -24,6 +24,8 @@ export interface Draft {
 interface ComposeProps {
   draft: Draft;
   accounts: AccountInfo[];
+  /** It covers the whole screen (phones), so Back closes it. */
+  covers: boolean;
   /** 'saved-without-files': drafts keep the text, not what was attached. */
   onClose: (result: 'sent' | 'saved' | 'saved-without-files' | 'discarded') => void;
   onError: (msg: string) => void;
@@ -105,6 +107,31 @@ export function Compose(props: ComposeProps) {
       props.onError(`Couldn't save the draft${e instanceof ApiError ? `: ${e.message}` : '. No connection?'}`);
     }
   };
+
+  // The phone's Back button closes it like ✕ does. It adds a history entry of its own, so Back doesn't leave the app
+  // or close what's underneath. (Opened from the drafts, it already has that sheet's entry: App.)
+  const back = useRef(close);
+  back.current = close;
+  useEffect(() => {
+    if (!props.covers) return;
+    const state = () => history.state as { compose?: string } | null;
+    const enter = () => history.pushState({ ...state(), compose: d.id }, '', location.href);
+    if (state()?.compose) history.replaceState({ ...state(), compose: d.id }, '', location.href);
+    else enter();
+    const pop = () => {
+      if (state()?.compose === d.id) return;
+      // Saving takes a moment and can fail: until it's closed, a second Back mustn't leave the app either.
+      enter();
+      back.current();
+    };
+    window.addEventListener('popstate', pop);
+    return () => {
+      window.removeEventListener('popstate', pop);
+      // Closed: take our history entry back off.
+      if (state()?.compose === d.id) history.back();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const discard = async () => {
     await api(`/api/drafts/${d.id}`, { method: 'DELETE' }).catch(() => {});

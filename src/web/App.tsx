@@ -372,6 +372,13 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
     }
   };
 
+  const openDraft = (d: Draft) => {
+    // On a phone the message takes over the sheet's history entry: Back then goes to the list, not to the sheet.
+    if (!wide) history.replaceState({ ...history.state, sheet: undefined, compose: d.id }, '');
+    setDraftsOpen(false);
+    setCompose(d);
+  };
+
   const startReply = (m: Full, mode: 'reply' | 'all' | 'forward') => {
     const refs = [m.refs, m.messageId].filter(Boolean).join(' ');
     if (mode === 'forward') {
@@ -588,6 +595,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
         <Compose
           draft={compose}
           accounts={(status?.accounts ?? []).filter((a) => a.address)}
+          covers={!wide}
           onError={(m) => showToast(m)}
           onClose={(r) => {
             setCompose(null);
@@ -618,7 +626,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
           <p className="sub">Saved as you type, on every device.</p>
           <div className="menu-list">
             {drafts.map((d) => (
-              <button key={d.id} className="menu-item" onClick={() => (setDraftsOpen(false), setCompose(d))}>
+              <button key={d.id} className="menu-item" onClick={() => openDraft(d)}>
                 <FilePen size={19} />
                 <div style={{ minWidth: 0 }}>
                   {d.subject || '(no subject)'}
