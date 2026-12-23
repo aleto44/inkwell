@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Loader2, Paperclip, SendHorizontal, Trash2, X } from 'lucide-react';
-import { api, type AccountInfo, type Address } from '../api.ts';
-import { NOTHING_TYPED, addAddress, typedAddress, withTyped, type Typed } from '../draft.ts';
+import { ApiError, api, type AccountInfo, type Address } from '../api.ts';
+import { DraftSaver, NOTHING_TYPED, addAddress, typedAddress, withTyped, type Typed } from '../draft.ts';
 import { Avatar, FileIcon } from './bits.tsx';
 import { bytes, displayName } from '../util.ts';
 
@@ -21,7 +21,15 @@ export interface Draft {
   forwardFiles?: { filename: string; size: number; mimeType: string }[];
 }
 
-export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose: (result: 'sent' | 'saved' | 'discarded') => void; onError: (msg: string) => void }) {
+interface ComposeProps {
+  draft: Draft;
+  accounts: AccountInfo[];
+  /** 'saved-without-files': drafts keep the text, not what was attached. */
+  onClose: (result: 'sent' | 'saved' | 'saved-without-files' | 'discarded') => void;
+  onError: (msg: string) => void;
+}
+
+export function Compose(props: ComposeProps) {
   const [d, setD] = useState<Draft>(props.draft);
   const [typed, setTyped] = useState<Typed>(NOTHING_TYPED);
   const [files, setFiles] = useState<File[]>([]);
@@ -31,15 +39,22 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
   const fileRef = useRef<HTMLInputElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dirty = useRef(false);
+  const [saver] = useState(() => new DraftSaver());
+  const latest = useRef({ d, typed });
+  latest.current = { d, typed };
+  const closing = useRef(false);
 
   // Save the draft to the server as you type (so it's on every device and survives closing).
   useEffect(() => {
     if (!dirty.current) return;
     setSaved('saving');
     const t = setTimeout(() => {
-      api(`/api/drafts/${d.id}`, { method: 'PUT', body: JSON.stringify(d) })
-        .then(() => setSaved('saved'))
-        .catch(() => setSaved('idle'));
+      // Only about this version: what was typed since isn't saved yet.
+      const show = (s: 'saved' | 'idle') => latest.current.d === d && setSaved(s);
+      saver
+        .save(() => d)
+        .then(() => show('saved'))
+        .catch(() => show('idle'));
     }, 1200);
     return () => clearTimeout(t);
   }, [d]);
@@ -70,6 +85,8 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
   };
 
   const close = async () => {
+    if (closing.current) return;
+    closing.current = true;
     const d = commitTyped().draft;
     const empty = !d.text.trim() && !d.subject.trim() && !d.to.length && !d.cc.length && !d.bcc.length && !files.length;
     if (empty || !dirty.current) {
@@ -77,8 +94,16 @@ export function Compose(props: { draft: Draft; accounts: AccountInfo[]; onClose:
       props.onClose('discarded');
       return;
     }
-    await api(`/api/drafts/${d.id}`, { method: 'PUT', body: JSON.stringify(d) }).catch(() => {});
-    props.onClose('saved');
+    setSaved('saving');
+    try {
+      await saver.save(() => withTyped(latest.current.d, latest.current.typed).draft);
+      props.onClose(files.length ? 'saved-without-files' : 'saved');
+    } catch (e) {
+      // Closing it now would lose what you wrote.
+      closing.current = false;
+      setSaved('idle');
+      props.onError(`Couldn't save the draft${e instanceof ApiError ? `: ${e.message}` : '. No connection?'}`);
+    }
   };
 
   const discard = async () => {

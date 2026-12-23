@@ -10,7 +10,7 @@ import { parseMessage, storeMessage } from '../src/server/ingest.ts';
 import { createApp } from '../src/server/app.ts';
 import { addClient } from '../src/server/clients.ts';
 import { openAttachment } from '../src/web/api.ts';
-import { NOTHING_TYPED, withTyped } from '../src/web/draft.ts';
+import { DraftSaver, NOTHING_TYPED, withTyped } from '../src/web/draft.ts';
 
 const stub = (name: string, value: unknown) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 
@@ -73,4 +73,48 @@ test('writing: an address still being typed is on the message, and anything else
   assert.deepEqual(withTyped(d, { ...NOTHING_TYPED, to: 'ALICE@example.org' }).draft.to, [alice], 'nobody twice');
   assert.deepEqual(withTyped(d, { to: 'bob@example.org', cc: 'dan@example', bcc: ', ' }).left, { to: '', cc: 'dan@example', bcc: '' }, "half an address isn't dropped");
   assert.equal(withTyped(d, NOTHING_TYPED).draft, d);
+});
+
+test('writing: a draft counts as saved only once the server has it, newest version last', async (t) => {
+  const db = openDb(mkdtempSync(join(tmpdir(), 'inkwell-test-')));
+  const app = createApp(db);
+  const token = addClient(db, 'test');
+  stub('localStorage', { getItem: () => token });
+  let trouble: 'offline' | 'full' | null = 'offline';
+  let puts = 0;
+  let slow = Promise.resolve();
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    puts++;
+    await slow;
+    if (trouble === 'offline') throw new TypeError('Failed to fetch');
+    if (trouble === 'full') return new Response('{"error":"disk full"}', { status: 500 });
+    return app.request(path, init);
+  });
+  const kept = () => (db.prepare('SELECT data FROM st.drafts').all() as { data: string }[]).map((r) => JSON.parse(r.data).text);
+
+  const saver = new DraftSaver();
+  let d = draft({ text: 'Dear Alice' });
+  await assert.rejects(saver.save(() => d), /Failed to fetch/);
+  trouble = 'full';
+  await assert.rejects(saver.save(() => d), /disk full/);
+  assert.deepEqual(kept(), []);
+  trouble = null;
+  await saver.save(() => d);
+  assert.deepEqual(kept(), ['Dear Alice']);
+  puts = 0;
+  await saver.save(() => d);
+  assert.equal(puts, 0, 'already there: closing works without a connection too');
+
+  // Closing while the last save is still under way, and typing on meanwhile.
+  let go = () => {};
+  slow = new Promise((r) => (go = r));
+  const older = draft({ text: 'Dear Alice, how' });
+  const first = saver.save(() => older);
+  d = draft({ text: 'Dear Alice, how are' });
+  const second = saver.save(() => d);
+  await new Promise((r) => setImmediate(r));
+  d = draft({ text: 'Dear Alice, how are you' });
+  go();
+  await Promise.all([first, second]);
+  assert.deepEqual(kept(), ['Dear Alice, how are you']);
 });

@@ -594,6 +594,7 @@ function Mail({ theme, onTheme }: { theme: Theme; onTheme: (t: Theme) => void })
             loadDrafts();
             if (r === 'sent') showToast('Sent ✨');
             if (r === 'saved') showToast('Saved to drafts');
+            if (r === 'saved-without-files') showToast('Saved to drafts, without the attachments');
           }}
         />
       )}
