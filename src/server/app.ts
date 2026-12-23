@@ -335,6 +335,7 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
   const sends = new Map<string, ReturnType<Sender>>();
   const REMEMBER_SENDS = 500;
   app.post('/api/send', async (c) => {
+    const askedAt = Date.now();
     const form = await c.req.formData().catch(() => null);
     if (!form) return c.json({ error: 'expected a form' }, 400);
     const accountId = String(form.get('account') || 'main');
@@ -418,7 +419,9 @@ export function createApp(db: DB, opts: AppOptions = {}): Hono<Env> {
     try {
       const res = await sending;
       try {
-        if (typeof draft === 'string' && !changedElsewhere(draft, form.get('draftBase'), form.get('window'))) db.prepare('DELETE FROM st.drafts WHERE id = ?').run(draft);
+        if (typeof draft === 'string' && !changedElsewhere(draft, form.get('draftBase'), form.get('window'))) {
+          db.prepare('DELETE FROM st.drafts WHERE id = ? AND updated_at <= ?').run(draft, askedAt); // not what was written since
+        }
       } catch (e) {
         console.error('after sending:', e);
       }

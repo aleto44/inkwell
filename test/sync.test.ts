@@ -80,14 +80,14 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
   return server;
 }
 
-function startSync(t: TestContext, port: number, o: { dir?: string; keepDays?: number; missingMs?: number } = {}) {
+function startSync(t: TestContext, port: number, o: { dir?: string; keepDays?: number; missingMs?: number; doubtMs?: number } = {}) {
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'inkwell-sync-'));
   const accountFile = join(dir, 'account.env');
   writeFileSync(accountFile, 'INKWELL_ADDRESS=me@example.com\nINKWELL_IMAP_HOST=127.0.0.1\nINKWELL_PASSWORD=made-up\n');
   const db = openDb(join(dir));
   if (o.keepDays) setSetting(db, 'account:main', { keepDays: o.keepDays });
   const log: string[] = [];
-  const syncer = new Syncer(db, { accountFile, connect: { port, secure: false }, timing: { missingMs: o.missingMs ?? 0 }, log: (m) => log.push(m) });
+  const syncer = new Syncer(db, { accountFile, connect: { port, secure: false }, timing: { missingMs: o.missingMs ?? 0, doubtMs: o.doubtMs ?? 0 }, log: (m) => log.push(m) });
   const running = syncer.run();
   const stop = async () => (syncer.stop(), await running);
   t.after(stop);
@@ -229,7 +229,7 @@ test('sync: messages really deleted elsewhere go at once, and an emptied folder 
 });
 
 test('sync: an account that keeps the last days: one odd answer deletes nothing, a second one does', async (t) => {
-  const { server, once, round, uids, syncer, until } = await mailbox(t, { keepDays: 3650 });
+  const { server, once, round, uids } = await mailbox(t, { keepDays: 3650 });
   once('UID SEARCH', 'INBOX', ['* SEARCH', 'TAG OK done']);
   await round();
   assert.deepEqual(uids('INBOX'), [1, 2, 3, 4, 5], 'nothing found, once');
@@ -243,9 +243,27 @@ test('sync: an account that keeps the last days: one odd answer deletes nothing,
   await round();
   assert.deepEqual([uids('INBOX'), uids('Bulk')], [[3, 4, 5], []], 'really gone');
   once('UID SEARCH', 'INBOX', ['TAG OK done']);
-  syncer.wake();
-  await until('a failed round', () => syncer.status.state === 'error');
+  await round();
   assert.deepEqual(uids('INBOX'), [3, 4, 5], 'an answer without a list');
+});
+
+test('sync: an account that keeps the last days, with nothing recent, on a server that leaves the list out: the rest still syncs', async (t) => {
+  const { server, round, uids } = await mailbox(t, { keepDays: 3650 });
+  server.instead = (cmd, open, tag, say) => cmd === 'UID SEARCH' && open === 'INBOX' && (say(`${tag} OK done`), true);
+  server.folders.Later.push(3);
+  await round();
+  assert.deepEqual(uids('Later'), [1, 2, 3]);
+});
+
+test('sync: the same odd answer twice within minutes is one bad moment, not two', async (t) => {
+  const { server, round, uids } = await mailbox(t, { doubtMs: 60_000 });
+  const real = server.folders.INBOX;
+  server.folders.INBOX = [];
+  await round(); await round(); await round();
+  assert.deepEqual(uids('INBOX'), [1, 2, 3, 4, 5]);
+  server.folders.INBOX = real;
+  await round();
+  assert.deepEqual(uids('INBOX'), [1, 2, 3, 4, 5]);
 });
 
 test('sync: a renumbered folder keeps its copy until the new numbers are known', async (t) => {

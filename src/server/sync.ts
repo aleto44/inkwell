@@ -88,6 +88,8 @@ const STEADY_MS = 60_000;
 /** A folder's copy goes when this many rounds in a row, over at least this long, didn't list the folder. */
 const MISSING_ROUNDS = 3;
 const MISSING_MS = 10 * 60_000;
+/** A message that a doubtful answer didn't have goes when another one, at least this much later, doesn't have it either. */
+const DOUBT_MS = 3 * 60_000;
 const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
 
 /** Per-account choices, kept in state.db (`settings` key `account:<id>`), changed in the app. */
@@ -122,7 +124,7 @@ export interface SyncerOptions {
   /** For tests: connect somewhere other than port 993 with TLS. */
   connect?: { port?: number; secure?: boolean; tlsRejectUnauthorized?: boolean; disableAutoIdle?: boolean };
   /** For tests: shorter waits. */
-  timing?: { steadyMs?: number; missingMs?: number };
+  timing?: { steadyMs?: number; missingMs?: number; doubtMs?: number };
 }
 
 export class Syncer {
@@ -139,8 +141,8 @@ export class Syncer {
   private accountStamp = '';
   private lastFull = 0;
   private rounds = 0;
-  /** Per folder: the messages a round didn't find, in an answer that needs a second opinion. */
-  private doubts = new Map<string, { round: number; uids: Set<number> }>();
+  /** Per folder: the messages a round didn't find, in an answer that needs a second opinion, and since when. */
+  private doubts = new Map<string, { round: number; uids: Map<number, number> }>();
   /** The inbox as the last round left it, to notice mail that came in since. */
   private inboxSeen = '';
   private log: (msg: string) => void;
@@ -396,12 +398,17 @@ export class Syncer {
     return ids.length;
   }
 
-  /** Which of these messages an earlier round didn't find either. The others are remembered for the next one. */
+  /**
+   * Which of these messages an earlier round didn't find either, long enough ago: two rounds can be a second apart (pulling
+   * down twice, a connection that dropped), and then it's the same bad moment. The others are remembered for the next one.
+   */
   private stillGone(path: string, uids: number[]): number[] {
     const before = this.doubts.get(path);
     if (before?.round === this.rounds) return [];
-    const again = uids.filter((u) => before?.uids.has(u));
-    this.doubts.set(path, { round: this.rounds, uids: new Set(uids) });
+    const now = Date.now();
+    const since = new Map(uids.map((u) => [u, before?.uids.get(u) ?? now]));
+    const again = uids.filter((u) => before?.uids.has(u) && now - since.get(u)! >= (this.opts.timing?.doubtMs ?? DOUBT_MS));
+    this.doubts.set(path, { round: this.rounds, uids: since });
     return again;
   }
 
@@ -468,8 +475,9 @@ export class Syncer {
       const since = keepDays ? new Date(Date.now() - keepDays * 86_400_000) : null;
       let found: number[] | false | undefined = [];
       try {
-        // `strict`: an answer that was cut short or can't be read is an error, not a shorter list.
-        if (mb.exists) found = await client.search(since ? { since } : { all: true }, { uid: true, strict: true });
+        // `strict`: an answer that was cut short or can't be read is an error, not a shorter list. Not for the last days:
+        // there, nothing found is normal, and some servers say that by leaving the list out.
+        if (mb.exists) found = await client.search(since ? { since } : { all: true }, { uid: true, strict: !since });
       } catch (e) {
         if ((e as { code?: string }).code !== 'InvalidSearchResponse') throw e;
         found = false;

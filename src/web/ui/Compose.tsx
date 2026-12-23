@@ -174,7 +174,7 @@ export function Compose(props: ComposeProps) {
     form.set('account', d.account ?? 'main');
     for (const f of files) form.append('file', f, f.name);
     try {
-      await api('/api/send', { method: 'POST', body: form, signal: AbortSignal.timeout(5 * 60_000) });
+      await api('/api/send', { method: 'POST', body: form, signal: AbortSignal.timeout(5 * 60_000 + Math.round(files.reduce((n, f) => n + f.size, 0) / 20)) }); // and at least 20 KB a second for attachments
       const gone = saver.drop();
       props.onClose({ as: 'sent', gone });
     } catch (e) {

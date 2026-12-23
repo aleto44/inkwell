@@ -128,3 +128,20 @@ test('sending: trouble after it went out is not "not sent", and a newer draft st
   }
   assert.equal(sent.length, 2);
 });
+
+test('sending: what was written after tapping Send isn\'t deleted with the draft', async () => {
+  let go!: () => void;
+  const { db, send } = mailbox(() => new Promise<void>((r) => { go = r; }));
+  const save = (text: string, at: number) =>
+    db.prepare('INSERT OR REPLACE INTO st.drafts (id, data, updated_at) VALUES (?, ?, ?)').run('draft-0001', JSON.stringify({ text, window: 'w1' }), at);
+  const left = () => (db.prepare('SELECT data FROM st.drafts').all() as { data: string }[]).map((r) => JSON.parse(r.data).text);
+  for (const later of [true, false]) {
+    save('hi', Date.now() - 1000);
+    const s = send({ draftId: 'draft-0001', window: 'w1', text: `hi ${later}` });
+    await new Promise((r) => setTimeout(r, 30));
+    if (later) save('hi, and one more thing', Date.now());
+    go();
+    assert.equal((await s).status, 200);
+    assert.deepEqual(left(), later ? ['hi, and one more thing'] : []);
+  }
+});
