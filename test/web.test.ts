@@ -11,6 +11,7 @@ import { createApp } from '../src/server/app.ts';
 import { addClient } from '../src/server/clients.ts';
 import { openAttachment } from '../src/web/api.ts';
 import { DraftSaver, NOTHING_TYPED, withTyped } from '../src/web/draft.ts';
+import { holdReload, reloadWhenFree } from '../src/web/update.ts';
 
 const stub = (name: string, value: unknown) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 
@@ -117,4 +118,26 @@ test('writing: a draft counts as saved only once the server has it, newest versi
   go();
   await Promise.all([first, second]);
   assert.deepEqual(kept(), ['Dear Alice, how are you']);
+});
+
+test('a new version of the app never reloads the page under a message being written', () => {
+  let reloads = 0;
+  let onHide = () => {};
+  const page = { hidden: false, addEventListener: (_: string, fn: () => void) => (onHide = fn) };
+  stub('location', { reload: () => reloads++ });
+  stub('document', page);
+  reloadWhenFree();
+  assert.equal(reloads, 1, 'nothing being written: at once');
+  const closed = holdReload();
+  reloadWhenFree();
+  page.hidden = true;
+  onHide();
+  assert.equal(reloads, 1, 'writing: not even in the background');
+  closed();
+  page.hidden = false;
+  onHide();
+  assert.equal(reloads, 1, 'not while you look at it');
+  page.hidden = true;
+  onHide();
+  assert.equal(reloads, 2);
 });

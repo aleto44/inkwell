@@ -5,7 +5,9 @@ const PRECACHE = __PRECACHE__;
 const CACHE = `inkwell-${VERSION}`;
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(PRECACHE)).then(() => self.skipWaiting()));
+  // From the server, not the browser's own cache: an old page there would ask for files this version doesn't have.
+  const files = PRECACHE.map((f) => new Request(f, { cache: 'reload' }));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(files)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -17,9 +19,10 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
-  // Pages: the app shell (routes like /m/123 are the same page).
+  // Pages: the app shell (routes like /m/123 are the same page), from the device, so a slow connection doesn't leave
+  // the screen blank. A new version comes with a new service worker, and the page reloads when that takes over.
   if (e.request.mode === 'navigate') {
-    e.respondWith(fetch(e.request).catch(() => caches.match('/')));
+    e.respondWith(caches.match('/').then((hit) => hit || fetch(e.request)));
     return;
   }
   e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request)));

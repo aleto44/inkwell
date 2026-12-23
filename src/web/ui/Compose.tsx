@@ -4,6 +4,7 @@ import { ApiError, api, type AccountInfo, type Address } from '../api.ts';
 import { DraftSaver, NOTHING_TYPED, addAddress, typedAddress, withTyped, type Typed } from '../draft.ts';
 import { Avatar, FileIcon } from './bits.tsx';
 import { bytes, displayName } from '../util.ts';
+import { holdReload } from '../update.ts';
 
 export interface Draft {
   id: string;
@@ -45,6 +46,9 @@ export function Compose(props: ComposeProps) {
   const latest = useRef({ d, typed });
   latest.current = { d, typed };
   const closing = useRef(false);
+
+  // A new version of the app waits until this is closed.
+  useEffect(holdReload, []);
 
   // Save the draft to the server as you type (so it's on every device and survives closing).
   useEffect(() => {
