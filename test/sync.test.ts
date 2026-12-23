@@ -6,14 +6,15 @@ import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openDb } from '../src/server/db.ts';
+import { openDb, setSetting } from '../src/server/db.ts';
 import { Syncer } from '../src/server/sync.ts';
 
 type Answer = 'refuse' | 'nothing' | undefined;
+type Say = (...lines: string[]) => void;
 
-/** Just enough IMAP for the sync. `folders` maps a folder to its message numbers; `onSearch` can spoil the next answer. */
+/** Just enough IMAP for the sync. `folders` maps a folder to its message numbers; `onSearch` can spoil an answer, and `instead` replaces any (true: done). */
 async function mailServer(t: TestContext, folders: Record<string, number[]>) {
-  const server = { folders, onSearch: (_folder: string): Answer => undefined, port: 0 };
+  const server = { folders, onSearch: (_folder: string): Answer => undefined, instead: (_command: string, _folder: string, _tag: string, _say: Say): boolean => false, validity: 7, port: 0 };
   const sockets = new Set<Socket>();
   const net = createServer((s) => {
     sockets.add(s);
@@ -26,7 +27,9 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
     const command = (line: string) => {
       if (idle && line === 'DONE') return say(`${idle} OK done`), void (idle = '');
       const [, tag, cmd, rest] = line.match(/^(\S+) ((?:UID )?\S+) ?(.*)$/)!;
+      if (cmd.toUpperCase() === 'SELECT') open = rest.replace(/"/g, '').split(' (')[0];
       const uids = folders[open] ?? [];
+      if (!/ ""$/.test(line) && server.instead(cmd.toUpperCase(), open, tag, say)) return;
       switch (cmd.toUpperCase()) {
         case 'CAPABILITY':
           return say('* CAPABILITY IMAP4rev1 IDLE SPECIAL-USE', `${tag} OK done`);
@@ -34,9 +37,9 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
           if (/ ""$/.test(line)) return say('* LIST (\\Noselect) "/" ""', `${tag} OK done`);
           return say(...Object.keys(folders).map((f) => `* LIST (\\HasNoChildren${f === 'Bulk' ? ' \\Junk' : ''}) "/" "${f}"`), `${tag} OK done`);
         case 'SELECT':
-          open = rest.replace(/"/g, '').split(' (')[0];
+          if (!folders[open]) return say(`${tag} NO no such folder`);
           return say(
-            '* FLAGS (\\Seen \\Flagged \\Answered)', `* ${folders[open].length} EXISTS`, '* OK [UIDVALIDITY 7] ok', `* OK [UIDNEXT ${Math.max(0, ...folders[open]) + 1}] ok`,
+            '* FLAGS (\\Seen \\Flagged \\Answered)', `* ${folders[open].length} EXISTS`, `* OK [UIDVALIDITY ${server.validity}] ok`, `* OK [UIDNEXT ${Math.max(0, ...folders[open]) + 1}] ok`,
             `${tag} OK [READ-WRITE] done`,
           );
         case 'UID SEARCH': {
@@ -77,21 +80,30 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
   return server;
 }
 
-function startSync(t: TestContext, port: number) {
-  const dir = mkdtempSync(join(tmpdir(), 'inkwell-sync-'));
+function startSync(t: TestContext, port: number, o: { dir?: string; keepDays?: number; missingMs?: number } = {}) {
+  const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'inkwell-sync-'));
   const accountFile = join(dir, 'account.env');
   writeFileSync(accountFile, 'INKWELL_ADDRESS=me@example.com\nINKWELL_IMAP_HOST=127.0.0.1\nINKWELL_PASSWORD=made-up\n');
   const db = openDb(join(dir));
+  if (o.keepDays) setSetting(db, 'account:main', { keepDays: o.keepDays });
   const log: string[] = [];
-  const syncer = new Syncer(db, { accountFile, connect: { port, secure: false }, log: (m) => log.push(m) });
+  const syncer = new Syncer(db, { accountFile, connect: { port, secure: false }, timing: { missingMs: o.missingMs ?? 0 }, log: (m) => log.push(m) });
   const running = syncer.run();
-  t.after(async () => (syncer.stop(), await running));
+  const stop = async () => (syncer.stop(), await running);
+  t.after(stop);
   const uids = (folder: string) => (db.prepare('SELECT uid FROM messages WHERE folder = ? ORDER BY uid').all(folder) as { uid: number }[]).map((r) => r.uid);
   const until = async (what: string, fn: () => boolean) => {
     for (const end = Date.now() + 60_000; !fn(); await new Promise((r) => setTimeout(r, 20)))
       if (Date.now() > end) assert.fail(`timed out waiting for: ${what} (${JSON.stringify(syncer.status)}, log: ${log.join(' | ')})`);
   };
-  return { syncer, log, uids, until };
+  /** One more round, from start to end. */
+  const round = async () => {
+    const before = syncer.status.lastRound;
+    await new Promise((r) => setTimeout(r, 5));
+    syncer.wake();
+    await until('another round', () => syncer.status.state === 'idle' && syncer.status.lastRound !== before);
+  };
+  return { dir, syncer, log, uids, until, round, stop };
 }
 
 for (const answer of ['refuse', 'nothing'] as const) {
@@ -128,3 +140,127 @@ for (const answer of ['refuse', 'nothing'] as const) {
     await until('the deleted message to leave', () => uids('Bulk').join() === '2');
   });
 }
+
+/** The usual mailbox, downloaded, with the sync waiting for the next round. */
+async function mailbox(t: TestContext, o: Parameters<typeof startSync>[2] = {}) {
+  const server = await mailServer(t, { INBOX: [1, 2, 3, 4, 5], Bulk: [1, 2], Later: [1, 2] });
+  const sync = startSync(t, server.port, o);
+  await sync.until('the first download', () => sync.syncer.status.state === 'idle' && sync.uids('INBOX').length === 5 && sync.uids('Bulk').length === 2 && sync.uids('Later').length === 2);
+  /** Gives this answer to a command, for one round. */
+  const once = (command: string, folder: string, answer: string[]) => {
+    let rounds = 0;
+    server.instead = (cmd, open, tag, say) => {
+      if (cmd === 'LIST' && ++rounds === 2) server.instead = () => false;
+      if (rounds > 1 || cmd !== command || (folder && open !== folder)) return false;
+      say(...answer.map((l) => l.replace('TAG', tag)));
+      return true;
+    };
+  };
+  return { server, once, ...sync };
+}
+
+for (const [what, answer] of [['comes back empty', ['TAG OK done']], ['lacks the inbox', ['* LIST () "/" "Bulk"', 'TAG OK done']]] as const) {
+  test(`sync: a list of folders that ${what} deletes nothing`, async (t) => {
+    const { once, uids, syncer, until } = await mailbox(t);
+    once('LIST', '', [...answer]);
+    syncer.wake();
+    await until('a failed round', () => syncer.status.state === 'error');
+    assert.match(syncer.status.error!, /without the inbox/);
+    assert.deepEqual([uids('INBOX').length, uids('Bulk').length, uids('Later').length], [5, 2, 2]);
+  });
+}
+
+test('sync: a folder missing from the list goes only when it stays away, across restarts too', async (t) => {
+  const first = await mailbox(t);
+  first.once('LIST', '', ['* LIST () "/" "INBOX"', '* LIST () "/" "Bulk"', 'TAG OK done']);
+  await first.round();
+  assert.deepEqual(first.uids('Later'), [1, 2], 'missing once');
+  await first.round(); // back again: that starts the count over
+  delete first.server.folders.Later;
+  await first.round();
+  await first.round();
+  assert.deepEqual(first.uids('Later'), [1, 2], 'missing twice');
+  await first.stop();
+  const again = startSync(t, first.server.port, { dir: first.dir });
+  await again.until('the folder to go', () => again.uids('Later').length === 0);
+  assert.ok(again.log.includes('Later: gone at the provider'), again.log.join(' | '));
+  assert.deepEqual(again.uids('INBOX'), [1, 2, 3, 4, 5]);
+});
+
+test('sync: a missing folder stays for a while, however fast the rounds follow each other', async (t) => {
+  const { server, round, uids } = await mailbox(t, { missingMs: 60_000 });
+  delete server.folders.Later;
+  for (let i = 0; i < 5; i++) await round();
+  assert.deepEqual(uids('Later'), [1, 2]);
+});
+
+for (const [what, command, answer] of [
+  ['lists only some of its messages', 'UID SEARCH', ['* SEARCH 4 5', 'TAG OK done']],
+  ['says it is empty', 'SELECT', ['* 0 EXISTS', '* OK [UIDVALIDITY 7] ok', '* OK [UIDNEXT 6] ok', 'TAG OK [READ-WRITE] done']],
+] as const) {
+  test(`sync: an inbox that ${what}, once, keeps its copy here`, async (t) => {
+    const { once, round, uids, log } = await mailbox(t);
+    once(command, 'INBOX', [...answer]);
+    for (let i = 0; i < 3; i++) {
+      await round();
+      assert.deepEqual(uids('INBOX'), [1, 2, 3, 4, 5]);
+    }
+    // Not even deleted and downloaded again in between.
+    assert.ok(!log.some((l) => /removed at the provider/.test(l)), log.join(' | '));
+  });
+}
+
+test('sync: messages really deleted elsewhere go at once, and an emptied folder with the second round', async (t) => {
+  const { server, round, uids, until } = await mailbox(t);
+  server.folders.INBOX.splice(0, 2);
+  await round();
+  assert.deepEqual(uids('INBOX'), [3, 4, 5]);
+  server.folders.Bulk.length = 0;
+  await round();
+  assert.deepEqual(uids('Bulk'), [1, 2]);
+  await round();
+  await until('the emptied folder', () => uids('Bulk').length === 0);
+  // A provider whose numbers never add up doesn't keep deleted mail here for good.
+  server.instead = (cmd, open, tag, say) => cmd === 'UID SEARCH' && open === 'INBOX' && (say('* SEARCH 4 5', `${tag} OK done`), true);
+  await round();
+  assert.deepEqual(uids('INBOX'), [3, 4, 5]);
+  await round();
+  assert.deepEqual(uids('INBOX'), [4, 5]);
+});
+
+test('sync: an account that keeps the last days: one odd answer deletes nothing, a second one does', async (t) => {
+  const { server, once, round, uids, syncer, until } = await mailbox(t, { keepDays: 3650 });
+  once('UID SEARCH', 'INBOX', ['* SEARCH', 'TAG OK done']);
+  await round();
+  assert.deepEqual(uids('INBOX'), [1, 2, 3, 4, 5], 'nothing found, once');
+  await round();
+  once('UID SEARCH', 'INBOX', ['* SEARCH 5', 'TAG OK done']);
+  await round();
+  assert.deepEqual(uids('INBOX'), [1, 2, 3, 4, 5], 'only one found, once');
+  server.folders.INBOX.splice(0, 2);
+  server.folders.Bulk.length = 0;
+  await round();
+  await round();
+  assert.deepEqual([uids('INBOX'), uids('Bulk')], [[3, 4, 5], []], 'really gone');
+  once('UID SEARCH', 'INBOX', ['TAG OK done']);
+  syncer.wake();
+  await until('a failed round', () => syncer.status.state === 'error');
+  assert.deepEqual(uids('INBOX'), [3, 4, 5], 'an answer without a list');
+});
+
+test('sync: a renumbered folder keeps its copy until the new numbers are known', async (t) => {
+  const { server, once, round, uids, log } = await mailbox(t);
+  server.validity = 8;
+  server.folders.Bulk = [11, 12];
+  once('UID SEARCH', 'Bulk', ['TAG NO [UNAVAILABLE] Try again later']);
+  await round();
+  assert.deepEqual(uids('Bulk'), [1, 2]);
+  await round();
+  assert.deepEqual(uids('Bulk'), [11, 12], log.join(' | '));
+  server.validity = 9;
+  server.folders.Later.length = 0;
+  await round();
+  assert.deepEqual(uids('Later'), [1, 2], 'renumbered and suddenly empty');
+  await round();
+  assert.deepEqual(uids('Later'), []);
+});

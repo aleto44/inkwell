@@ -8,7 +8,8 @@
 //
 // Deleting in Inkwell never deletes at the provider (see mailbox.ts). If a message disappears from
 // the provider (deleted in another app, or its spam folder emptied), the copy here goes too:
-// the provider is the record, this is a copy of it.
+// the provider is the record, this is a copy of it. But providers have bad moments, so a surprising answer (fewer
+// messages than the folder says it has, a folder missing from the list) has to be repeated before anything goes.
 
 import { ImapFlow, type ListResponse } from 'imapflow';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -84,6 +85,9 @@ const IDLE_MS = 4 * 60_000;
 const MIN_RETRY_MS = 15_000;
 /** A connection that worked this long and then dropped is just reconnected (Yahoo drops them hourly). */
 const STEADY_MS = 60_000;
+/** A folder's copy goes when this many rounds in a row, over at least this long, didn't list the folder. */
+const MISSING_ROUNDS = 3;
+const MISSING_MS = 10 * 60_000;
 const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
 
 /** Per-account choices, kept in state.db (`settings` key `account:<id>`), changed in the app. */
@@ -118,7 +122,7 @@ export interface SyncerOptions {
   /** For tests: connect somewhere other than port 993 with TLS. */
   connect?: { port?: number; secure?: boolean; tlsRejectUnauthorized?: boolean; disableAutoIdle?: boolean };
   /** For tests: shorter waits. */
-  timing?: { steadyMs?: number };
+  timing?: { steadyMs?: number; missingMs?: number };
 }
 
 export class Syncer {
@@ -134,6 +138,9 @@ export class Syncer {
   private asked: (() => void)[] = [];
   private accountStamp = '';
   private lastFull = 0;
+  private rounds = 0;
+  /** Per folder: the messages a round didn't find, in an answer that needs a second opinion. */
+  private doubts = new Map<string, { round: number; uids: Set<number> }>();
   /** The inbox as the last round left it, to notice mail that came in since. */
   private inboxSeen = '';
   private log: (msg: string) => void;
@@ -331,7 +338,10 @@ export class Syncer {
   private async folders(client: ImapFlow): Promise<ListResponse[]> {
     const special = (f: ListResponse) => (f.path.toUpperCase() === 'INBOX' ? '\\Inbox' : (f.specialUse ?? null));
     const standardOnly = this.settings().folders === 'standard';
-    const list = (await client.list()).filter((f) => {
+    const all = await client.list();
+    // Every mailbox has an inbox, so this isn't the whole list.
+    if (!all.some((f) => f.path.toUpperCase() === 'INBOX')) throw new Error("the provider's list of folders came without the inbox");
+    const list = all.filter((f) => {
       if (f.flags.has('\\Noselect') || f.flags.has('\\NonExistent')) return false;
       const sp = special(f);
       if (sp && SKIP_SPECIAL.has(sp)) return false;
@@ -341,6 +351,7 @@ export class Syncer {
     tx(this.db, () => {
       this.db.prepare("UPDATE folders SET seen_on_server = 0 WHERE account = ? AND path NOT LIKE 'import:%'").run(this.id);
       for (const f of list) {
+        this.db.prepare('DELETE FROM meta WHERE key = ?').run(this.mk(`missing:${f.path}`));
         this.db
           .prepare(
             `INSERT INTO folders (path, account, imap_path, name, special, seen_on_server) VALUES (?, ?, ?, ?, ?, 1)
@@ -348,9 +359,27 @@ export class Syncer {
           )
           .run(this.local(f.path), this.id, f.path, f.path.toUpperCase() === 'INBOX' ? 'Inbox' : f.name, special(f));
       }
-      // A folder that's gone at the provider (or no longer synced): its messages go too.
-      const gone = this.db.prepare('SELECT path FROM folders WHERE account = ? AND seen_on_server = 0').all(this.id) as { path: string }[];
+      // A folder that's no longer synced: its messages go too. One that's gone at the provider as well, once it has
+      // stayed away for a while (counted in the database, so restarts don't matter).
+      const gone = this.db.prepare('SELECT path, imap_path, special FROM folders WHERE account = ? AND seen_on_server = 0').all(this.id) as {
+        path: string;
+        imap_path: string;
+        special: string | null;
+      }[];
       for (const g of gone) {
+        const key = this.mk(`missing:${g.imap_path}`);
+        const unwanted = standardOnly && !STANDARD.has(g.special ?? '') && all.some((f) => f.path === g.imap_path);
+        if (!unwanted) {
+          const before = JSON.parse(getMeta(this.db, key) ?? 'null') as { since: number; rounds: number } | null;
+          const missing = { since: before?.since ?? Date.now(), rounds: (before?.rounds ?? 0) + 1 };
+          if (missing.rounds < MISSING_ROUNDS || Date.now() - missing.since < (this.opts.timing?.missingMs ?? MISSING_MS)) {
+            if (!before) this.log(`${g.imap_path}: not in the provider's list of folders; keeping it for now`);
+            setMeta(this.db, key, JSON.stringify(missing));
+            continue;
+          }
+          this.log(`${g.imap_path}: gone at the provider`);
+        }
+        this.db.prepare('DELETE FROM meta WHERE key = ?').run(key);
         this.removeWhere('folder = ?', [g.path]);
         this.db.prepare('DELETE FROM folders WHERE path = ?').run(g.path);
       }
@@ -367,8 +396,18 @@ export class Syncer {
     return ids.length;
   }
 
+  /** Which of these messages an earlier round didn't find either. The others are remembered for the next one. */
+  private stillGone(path: string, uids: number[]): number[] {
+    const before = this.doubts.get(path);
+    if (before?.round === this.rounds) return [];
+    const again = uids.filter((u) => before?.uids.has(u));
+    this.doubts.set(path, { round: this.rounds, uids: new Set(uids) });
+    return again;
+  }
+
   /** One pass over every folder. True when there's more to download. */
   private async round(client: ImapFlow, acct: Account, full: boolean): Promise<boolean> {
+    this.rounds++;
     let folders = await this.folders(client);
     // Someone asked for new mail: only the inbox and spam, to go easy on the provider.
     if (this.asked.length && !full && getMeta(this.db, this.mk('first_download_done')) === '1') {
@@ -423,18 +462,20 @@ export class Syncer {
       const stored = this.db.prepare('SELECT uidvalidity, special FROM folders WHERE path = ?').get(path) as
         | { uidvalidity: number | null; special: string | null }
         | undefined;
-      if (stored?.uidvalidity != null && stored.uidvalidity !== uidvalidity) {
-        // The provider renumbered the folder: its old copies can't be matched any more.
-        this.log(`${path}: UIDVALIDITY changed; downloading it again`);
-        tx(this.db, () => this.removeWhere('folder = ? AND uidvalidity != ?', [path, uidvalidity]));
-      }
       const isInbox = stored?.special === '\\Inbox';
       if (isInbox) this.inboxSeen = `${mb.uidNext}:${mb.exists}`;
       // With "keep the last N days", only those are asked for; older ones here leave below.
       const since = keepDays ? new Date(Date.now() - keepDays * 86_400_000) : null;
-      const found = mb.exists ? await client.search(since ? { since } : { all: true }, { uid: true }) : [];
-      // Refused ("try again later"), or no messages in a folder that has some: that isn't an empty folder, so
-      // nothing here may be deleted for it. Without the inbox the round has failed; another folder waits for the next.
+      let found: number[] | false | undefined = [];
+      try {
+        // `strict`: an answer that was cut short or can't be read is an error, not a shorter list.
+        if (mb.exists) found = await client.search(since ? { since } : { all: true }, { uid: true, strict: true });
+      } catch (e) {
+        if ((e as { code?: string }).code !== 'InvalidSearchResponse') throw e;
+        found = false;
+      }
+      // Refused ("try again later"), unreadable, or no messages in a folder that has some: that isn't an empty folder,
+      // so nothing here may be deleted for it. Without the inbox the round has failed; another folder waits for the next.
       if (!found || (!found.length && !since && mb.exists)) {
         const problem = `${imapPath}: the provider didn't say which messages it has`;
         if (imapPath.toUpperCase() === 'INBOX') throw new Error(problem);
@@ -442,10 +483,21 @@ export class Syncer {
         return { added: 0, remaining: 0 };
       }
       const serverUids = found;
+      if (stored?.uidvalidity != null && stored.uidvalidity !== uidvalidity) {
+        // The provider renumbered the folder: its old copies can't be matched any more.
+        const old = (this.db.prepare('SELECT uid FROM messages WHERE folder = ? AND uidvalidity != ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid);
+        if (!serverUids.length && this.stillGone(path, old).length < old.length) return { added: 0, remaining: 0 };
+        this.log(`${path}: UIDVALIDITY changed; downloading it again`);
+        tx(this.db, () => this.removeWhere('folder = ? AND uidvalidity != ?', [path, uidvalidity]));
+      }
       const local = new Set(
         (this.db.prepare('SELECT uid FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
       );
-      const gone = goneUids(local, serverUids, since ? Infinity : IMAP_WINDOW);
+      let gone = goneUids(local, serverUids, since ? Infinity : IMAP_WINDOW);
+      // As many as the folder says it has: that's all of them. Otherwise (fewer, or suddenly none, or only the last
+      // days were asked for, which can't be counted) a message goes when a second round in a row doesn't find it.
+      if (!since && mb.exists && serverUids.length >= mb.exists) this.doubts.delete(path);
+      else gone = this.stillGone(path, gone);
       if (gone.length) {
         tx(this.db, () => {
           for (const uid of gone) this.removeWhere('folder = ? AND uidvalidity = ? AND uid = ?', [path, uidvalidity, uid]);

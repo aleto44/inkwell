@@ -56,6 +56,9 @@ await until('changing the setting downloads the rest', () => n('inbox', 'junk') 
 // Back to 7 days: older ones leave this copy (the provider keeps them).
 setSetting(db, 'account:junk', { keepDays: 7, folders: 'standard' });
 accounts.wake('junk');
+await until('the custom folder goes', () => n('all', 'junk') <= 5);
+await new Promise((r) => setTimeout(r, 1000));
+accounts.wake('junk'); // a second round confirms what the first didn't find
 await until('shrinking the window removes older copies and the custom folder', () => n('inbox', 'junk') === 2 && n('all', 'junk') === 2);
 assert.equal(((await b.status('INBOX', { messages: true })) || { messages: 0 }).messages, 5, 'the provider still has them');
 assert.equal(n('inbox', 'main'), 5, 'the main account is untouched');
