@@ -93,6 +93,8 @@ const DOUBT_MS = 3 * 60_000;
 /** A read or star mark the provider keeps refusing is given up after this many tries, and not within a day. */
 const MARK_TRIES = 10;
 const MARK_GIVE_UP_MS = 24 * 3600_000;
+/** This many refusals in a row, of ever smaller batches (100 messages down to one is 7): it's not about one message. */
+const MAX_REFUSALS = 8;
 const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
 
 /** Per-account choices, kept in state.db (`settings` key `account:<id>`), changed in the app. */
@@ -274,6 +276,13 @@ export class Syncer {
     });
   }
 
+  private marksFailed = false;
+  private async sendMarks(client: ImapFlow): Promise<void> {
+    this.marksFailed = true;
+    await this.pushPending(client);
+    this.marksFailed = false;
+  }
+
   private async session(acct: Account): Promise<void> {
     const c = this.opts.connect ?? {};
     const client = new ImapFlow({
@@ -301,12 +310,15 @@ export class Syncer {
       const full = Date.now() - this.lastFull > FULL_ROUND_MS;
       this.status = { ...this.status, state: 'syncing' };
       this.woken = false;
-      await this.pushPending(client);
+      // After a drop while sending marks, new mail goes first: it mustn't wait for a mark that ends every connection.
+      const marksLast = this.marksFailed;
+      if (!marksLast) await this.sendMarks(client);
       const more = await this.round(client, acct, full);
       if (full) this.lastFull = Date.now();
       this.status = { ...this.status, state: 'idle', lastRound: Date.now(), progress: null, error: null };
       setMeta(this.db, this.mk('last_round'), String(Date.now()));
       this.writeStatus();
+      if (marksLast) await this.sendMarks(client);
       if (more) continue;
       await this.maintainRedFlags();
       if (this.id === 'main') await this.maintainFilter();
@@ -604,9 +616,11 @@ export class Syncer {
 
   /** Read/star marks changed elsewhere (another app, the provider's website). */
   private async refreshFlags(client: ImapFlow, path: string, uidvalidity: number, range = '1:*'): Promise<void> {
-    const pending = new Set(
-      (this.db.prepare('SELECT uid FROM pending WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number }[]).map((r) => r.uid),
-    );
+    // Marks still to be sent count as they are here; the rest of the message follows the provider.
+    const bits: Record<string, number> = { '\\Seen': 1, '\\Flagged': 2, '\\Answered': 4 };
+    const pending = new Map<number, number>();
+    for (const r of this.db.prepare('SELECT uid, flag FROM pending WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as { uid: number; flag: string }[])
+      pending.set(r.uid, (pending.get(r.uid) ?? 0) | (bits[r.flag] ?? 0));
     const current = new Map<number, number>();
     for (const r of this.db.prepare('SELECT uid, seen | (flagged << 1) | (answered << 2) AS f FROM messages WHERE folder = ? AND uidvalidity = ?').all(path, uidvalidity) as {
       uid: number;
@@ -615,10 +629,11 @@ export class Syncer {
       current.set(r.uid, r.f);
     const changes: [number, number][] = [];
     for await (const msg of client.fetch(range, { uid: true, flags: true }, { uid: true })) {
-      if (pending.has(msg.uid)) continue;
       const fl = msg.flags ?? new Set<string>();
-      const f = (fl.has('\\Seen') ? 1 : 0) | (fl.has('\\Flagged') ? 2 : 0) | (fl.has('\\Answered') ? 4 : 0);
+      const there = (fl.has('\\Seen') ? 1 : 0) | (fl.has('\\Flagged') ? 2 : 0) | (fl.has('\\Answered') ? 4 : 0);
       const had = current.get(msg.uid);
+      const ours = pending.get(msg.uid) ?? 0;
+      const f = (there & ~ours) | ((had ?? 0) & ours);
       if (had !== undefined && had !== f) changes.push([msg.uid, f]);
     }
     if (!changes.length) return;
@@ -629,55 +644,76 @@ export class Syncer {
   }
 
   /**
-   * Sends queued read/star marks, up to 100 messages per IMAP command. Each batch is read from the
-   * database just before it's sent, so a mark removed from the queue meanwhile never goes out.
-   * A mark leaves the queue once the provider has taken it. One that's refused waits for the next round.
+   * Sends queued read/star marks, up to 100 messages per IMAP command. A mark leaves the queue once the provider has
+   * taken it; one that's refused waits for the next round. A mark changed while it's on its way is a new row, maybe
+   * with the same id, so a row is only touched if it still says what was sent.
    */
   private async pushPending(client: ImapFlow): Promise<void> {
-    type Row = { id: number; tries: number; created_at: number; uid: number };
-    // Folders from an import exist only here.
-    this.db.prepare("DELETE FROM pending WHERE folder LIKE 'import:%'").run();
-    const refused = (rows: Row[], what: string, why: string) => {
+    type Row = { id: number; uid: number; flag: string; value: number; tries: number; created_at: number };
+    const same = 'id = ? AND uid = ? AND flag = ? AND value = ?';
+    const forget = (rows: Row[]) => {
+      for (const r of rows) this.db.prepare(`DELETE FROM pending WHERE ${same}`).run(r.id, r.uid, r.flag, r.value);
+    };
+    // A provider can refuse everything for hours, so those wait a day. One that hangs up on the same mark every time holds up the rest.
+    const failed = (rows: Row[], what: string, why: string, hungUp = false) => {
       const late = Date.now() - (this.opts.timing?.giveUpMs ?? MARK_GIVE_UP_MS);
-      const over = rows.filter((r) => r.tries + 1 >= MARK_TRIES && r.created_at <= late);
+      const over = rows.filter((r) => r.tries + 1 >= MARK_TRIES && (hungUp || r.created_at <= late));
       if (rows.some((r) => !r.tries)) this.log(`couldn't set ${what}: ${why}; trying again later`);
       if (over.length) this.log(`gave up setting ${what} (${over.length} messages): ${why}`);
       tx(this.db, () => {
-        for (const r of rows) this.db.prepare('UPDATE pending SET tries = tries + 1 WHERE id = ?').run(r.id);
-        for (const r of over) this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
+        for (const r of rows) this.db.prepare(`UPDATE pending SET tries = tries + 1 WHERE ${same}`).run(r.id, r.uid, r.flag, r.value);
+        forget(over);
       });
     };
+    // Folders from an import exist only here.
+    this.db.prepare("DELETE FROM pending WHERE folder LIKE 'import:%'").run();
     const folders = this.db
       .prepare('SELECT DISTINCT p.folder, f.imap_path FROM pending p JOIN folders f ON f.path = p.folder WHERE f.account = ?')
       .all(this.id) as { folder: string; imap_path: string }[];
     for (const { folder, imap_path } of folders) {
+      // Least tried first, so one that keeps failing doesn't stand in front of the others.
+      const all = () => this.db.prepare('SELECT * FROM pending WHERE folder = ? ORDER BY tries, id').all(folder) as Row[];
       let lock;
       try {
         lock = await client.getMailboxLock(imap_path);
       } catch (e) {
-        if (!client.usable) throw e; // the connection dropped: the next one sends them
-        refused(this.db.prepare('SELECT * FROM pending WHERE folder = ?').all(folder) as Row[], `marks in ${folder}`, (e as Error).message);
+        failed(all(), `marks in ${folder}`, (e as Error).message, !client.usable);
+        if (!client.usable) throw e;
         continue;
       }
       try {
         if (!client.mailbox) throw new Error('the connection dropped before the marks were sent');
         this.db.prepare('DELETE FROM pending WHERE folder = ? AND uidvalidity != ?').run(folder, Number(client.mailbox.uidValidity));
-        // One kind of mark at a time (read, unread, starred...), so one that's refused doesn't hold up the others.
-        const kinds = this.db.prepare('SELECT DISTINCT flag, value FROM pending WHERE folder = ?').all(folder) as { flag: string; value: number }[];
-        for (const { flag, value } of kinds) {
-          for (;;) {
-            const batch = this.db.prepare('SELECT * FROM pending WHERE folder = ? AND flag = ? AND value = ? ORDER BY id LIMIT 100').all(folder, flag, value) as Row[];
-            if (!batch.length) break;
+        const kinds = new Map<string, Row[]>(); // read, unread, starred...: one command each
+        for (const r of all()) kinds.set(`${r.flag} ${r.value}`, [...(kinds.get(`${r.flag} ${r.value}`) ?? []), r]);
+        for (const rows of kinds.values()) {
+          const { flag, value } = rows[0];
+          const what = `${value ? '' : 'no '}${flag} in ${folder}`;
+          let refusals = 0; // in a row
+          const send = async (some: Row[]): Promise<void> => {
+            // Only what's still wanted by now.
+            const batch = some.filter((r) => this.db.prepare(`SELECT 1 FROM pending WHERE ${same}`).get(r.id, r.uid, r.flag, r.value));
+            if (!batch.length) return;
+            if (refusals >= MAX_REFUSALS) return failed(batch, what, 'the provider refused');
             const uids = batch.map((r) => r.uid).join(',');
             // imapflow answers false, without an error, when the provider refuses or the connection drops.
             const ok = value ? await client.messageFlagsAdd(uids, [flag], { uid: true }) : await client.messageFlagsRemove(uids, [flag], { uid: true });
-            if (!ok) {
-              if (!client.usable) throw new Error('the connection dropped while sending marks');
-              refused(batch, `${value ? '' : 'no '}${flag} in ${folder}`, 'the provider refused');
-              break;
+            if (ok) {
+              refusals = 0;
+              return forget(batch);
             }
-            this.db.prepare(`DELETE FROM pending WHERE id IN (${batch.map((r) => r.id).join(',')})`).run();
-          }
+            if (!client.usable) {
+              failed(batch, what, 'the connection dropped', true);
+              throw new Error('the connection dropped while sending marks');
+            }
+            refusals++;
+            if (batch.length === 1) return failed(batch, what, 'the provider refused');
+            // Maybe because of one message: the others needn't wait for it.
+            const half = batch.length >> 1;
+            await send(batch.slice(0, half));
+            await send(batch.slice(half));
+          };
+          for (let i = 0; i < rows.length; i += 100) await send(rows.slice(i, i + 100));
         }
       } finally {
         lock.release();

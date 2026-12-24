@@ -16,7 +16,8 @@ type Say = (...lines: string[]) => void;
 /** Just enough IMAP for the sync. `folders` maps a folder to its message numbers; `onSearch` can spoil an answer, and `instead` replaces any (true: done). */
 async function mailServer(t: TestContext, folders: Record<string, number[]>) {
   const server = { folders, onSearch: (_folder: string): Answer => undefined, instead: (_command: string, _folder: string, _tag: string, _say: Say): boolean => false, validity: 7, port: 0,
-    /** Marks per message, `folder/uid`. */ marks: new Map<string, Set<string>>(), /** Hangs up on everyone. */ drop: () => {} };
+    /** Marks per message, `folder/uid`. */ marks: new Map<string, Set<string>>(), /** Hangs up on everyone. */ drop: () => {},
+    /** Refuses marks on these messages. */ refuse: (_uids: number[]) => false, saw: (_line: string) => {} };
   const sockets = new Set<Socket>();
   server.drop = () => sockets.forEach((s) => s.destroy());
   const net = createServer((s) => {
@@ -62,6 +63,8 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
         }
         case 'UID STORE': {
           const [, set, sign, names] = rest.match(/^(\S+) ([+-])FLAGS \((.*)\)$/)!;
+          server.saw(line);
+          if (server.refuse(set.split(',').flatMap((p) => { const [a, b = a] = p.split(':').map(Number); return Array.from({ length: b - a + 1 }, (_, i) => a + i); }))) return say(`${tag} NO refused`);
           for (const u of set.split(',')) {
             const marks = server.marks.get(`${open}/${u}`) ?? new Set<string>();
             for (const f of names.split(' ')) sign === '+' ? marks.add(f) : marks.delete(f);
@@ -369,4 +372,74 @@ test("marks: ten refusals within a day aren't enough to give up", async (t) => {
   server.instead = () => false;
   await round();
   assert.deepEqual([there('INBOX', 1), waiting()], ['\\Flagged', 0]);
+});
+
+test('marks: one that makes the provider hang up every time blocks neither new mail nor, for long, the other marks', async (t) => {
+  const { server, syncer, mark, there, waiting, uids, until, log, db } = await marking(t, { steadyMs: 0 });
+  await mark('star', 'INBOX', 1);
+  await mark('read', 'Later', 1);
+  let drops = 0;
+  server.instead = (cmd, open) => cmd === 'UID STORE' && open === 'INBOX' && (drops++, server.drop(), true);
+  server.folders.INBOX.push(6);
+  syncer.wake();
+  await until('the new message', () => uids('INBOX').includes(6));
+  db.exec('UPDATE pending SET tries = 8 WHERE tries < 8'); // or this test takes half a minute
+  await until('the other mark', () => there('Later', 1) === '\\Seen' && waiting() === 0);
+  assert.ok(drops <= 4, `${drops} drops`);
+  assert.ok(log.some((l) => /gave up/.test(l)), log.join(' | '));
+});
+
+test("marks: one message the provider refuses doesn't hold up the others", async (t) => {
+  const { server, mark, there, waiting, round } = await marking(t);
+  for (const u of [1, 2, 3, 4, 5]) await mark('read', 'INBOX', u);
+  let asked = 0;
+  server.saw = (line) => void (/UID STORE/.test(line) && asked++);
+  server.refuse = (uids) => uids.includes(3);
+  await round();
+  assert.deepEqual([1, 2, 3, 4, 5].map((u) => there('INBOX', u)), ['\\Seen', '\\Seen', '', '\\Seen', '\\Seen']);
+  assert.equal(waiting(), 1);
+  assert.ok(asked <= 7, `${asked} commands`);
+  server.refuse = () => false;
+  await round();
+  assert.deepEqual([there('INBOX', 3), waiting()], ['\\Seen', 0]);
+});
+
+test('marks: a hundred refused at once is a few commands, not hundreds', async (t) => {
+  const { server, db, round, waiting } = await marking(t);
+  for (let u = 1; u <= 250; u++) db.prepare("INSERT INTO pending (folder, uidvalidity, uid, flag, value, created_at) VALUES ('INBOX', 7, ?, '\\Flagged', 1, ?)").run(u, Date.now());
+  let asked = 0;
+  server.saw = (line) => void (/UID STORE/.test(line) && asked++);
+  server.refuse = () => true;
+  await round();
+  assert.equal(waiting(), 250);
+  assert.ok(asked <= 8, `${asked} commands`);
+  assert.deepEqual({ ...(db.prepare('SELECT min(tries) AS a, max(tries) AS b FROM pending').get() as object) }, { a: 1, b: 1 });
+  server.refuse = () => false;
+  await round();
+  assert.equal(waiting(), 0);
+});
+
+test('marks: changed while the first is on its way, the last one counts', async (t) => {
+  const { server, mark, here, there, waiting, round, until } = await marking(t);
+  await mark('read', 'INBOX', 1);
+  let changed: Promise<unknown> | undefined;
+  server.instead = (cmd, _open, tag, say) => {
+    if (cmd !== 'UID STORE' || changed) return false;
+    changed = mark('unread', 'INBOX', 1).then(() => (server.marks.set('INBOX/1', new Set(['\\Seen'])), say(`${tag} OK done`)));
+    return true;
+  };
+  await round();
+  await until('the change', () => !!changed);
+  await round();
+  assert.deepEqual([here('INBOX', 1).seen, there('INBOX', 1), waiting()], [0, '', 0]);
+});
+
+test('marks: while one waits, what another app did to that message still arrives', async (t) => {
+  const { server, mark, here, round } = await marking(t);
+  await mark('star', 'INBOX', 1);
+  server.refuse = () => true;
+  await round();
+  server.marks.set('INBOX/1', new Set(['\\Seen']));
+  await round();
+  assert.deepEqual(here('INBOX', 1), { seen: 1, flagged: 1 });
 });
