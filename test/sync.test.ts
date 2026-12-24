@@ -7,6 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, setSetting } from '../src/server/db.ts';
+import { act } from '../src/server/mailbox.ts';
 import { Syncer } from '../src/server/sync.ts';
 
 type Answer = 'refuse' | 'nothing' | undefined;
@@ -14,8 +15,10 @@ type Say = (...lines: string[]) => void;
 
 /** Just enough IMAP for the sync. `folders` maps a folder to its message numbers; `onSearch` can spoil an answer, and `instead` replaces any (true: done). */
 async function mailServer(t: TestContext, folders: Record<string, number[]>) {
-  const server = { folders, onSearch: (_folder: string): Answer => undefined, instead: (_command: string, _folder: string, _tag: string, _say: Say): boolean => false, validity: 7, port: 0 };
+  const server = { folders, onSearch: (_folder: string): Answer => undefined, instead: (_command: string, _folder: string, _tag: string, _say: Say): boolean => false, validity: 7, port: 0,
+    /** Marks per message, `folder/uid`. */ marks: new Map<string, Set<string>>(), /** Hangs up on everyone. */ drop: () => {} };
   const sockets = new Set<Socket>();
+  server.drop = () => sockets.forEach((s) => s.destroy());
   const net = createServer((s) => {
     sockets.add(s);
     s.on('close', () => sockets.delete(s));
@@ -53,7 +56,16 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
           for (const u of wanted) {
             const source = `From: Ann <ann@example.org>\r\nTo: me@example.com\r\nSubject: Hello ${u}\r\nMessage-ID: <${open}-${u}@example.org>\r\nDate: Tue, 3 Mar 2020 10:00:00 +0000\r\n\r\nhi\r\n`;
             const body = /BODY/.test(rest) ? ` RFC822.SIZE ${source.length} INTERNALDATE "03-Mar-2020 10:00:00 +0000" BODY[] {${source.length}}\r\n${source}` : '';
-            say(`* ${uids.indexOf(u) + 1} FETCH (UID ${u} FLAGS ()${body})`);
+            say(`* ${uids.indexOf(u) + 1} FETCH (UID ${u} FLAGS (${[...(server.marks.get(`${open}/${u}`) ?? [])].join(' ')})${body})`);
+          }
+          return say(`${tag} OK done`);
+        }
+        case 'UID STORE': {
+          const [, set, sign, names] = rest.match(/^(\S+) ([+-])FLAGS \((.*)\)$/)!;
+          for (const u of set.split(',')) {
+            const marks = server.marks.get(`${open}/${u}`) ?? new Set<string>();
+            for (const f of names.split(' ')) sign === '+' ? marks.add(f) : marks.delete(f);
+            server.marks.set(`${open}/${u}`, marks);
           }
           return say(`${tag} OK done`);
         }
@@ -80,14 +92,14 @@ async function mailServer(t: TestContext, folders: Record<string, number[]>) {
   return server;
 }
 
-function startSync(t: TestContext, port: number, o: { dir?: string; keepDays?: number; missingMs?: number; doubtMs?: number } = {}) {
+function startSync(t: TestContext, port: number, o: { dir?: string; keepDays?: number; missingMs?: number; doubtMs?: number; steadyMs?: number; giveUpMs?: number } = {}) {
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'inkwell-sync-'));
   const accountFile = join(dir, 'account.env');
   writeFileSync(accountFile, 'INKWELL_ADDRESS=me@example.com\nINKWELL_IMAP_HOST=127.0.0.1\nINKWELL_PASSWORD=made-up\n');
   const db = openDb(join(dir));
   if (o.keepDays) setSetting(db, 'account:main', { keepDays: o.keepDays });
   const log: string[] = [];
-  const syncer = new Syncer(db, { accountFile, connect: { port, secure: false }, timing: { missingMs: o.missingMs ?? 0, doubtMs: o.doubtMs ?? 0 }, log: (m) => log.push(m) });
+  const syncer = new Syncer(db, { accountFile, connect: { port, secure: false }, timing: { missingMs: o.missingMs ?? 0, doubtMs: o.doubtMs ?? 0, steadyMs: o.steadyMs, giveUpMs: o.giveUpMs }, log: (m) => log.push(m) });
   const running = syncer.run();
   const stop = async () => (syncer.stop(), await running);
   t.after(stop);
@@ -103,7 +115,7 @@ function startSync(t: TestContext, port: number, o: { dir?: string; keepDays?: n
     syncer.wake();
     await until('another round', () => syncer.status.state === 'idle' && syncer.status.lastRound !== before);
   };
-  return { dir, syncer, log, uids, until, round, stop };
+  return { dir, db, syncer, log, uids, until, round, stop };
 }
 
 for (const answer of ['refuse', 'nothing'] as const) {
@@ -281,4 +293,80 @@ test('sync: a renumbered folder keeps its copy until the new numbers are known',
   assert.deepEqual(uids('Later'), [1, 2], 'renumbered and suddenly empty');
   await round();
   assert.deepEqual(uids('Later'), []);
+});
+
+// Read and star marks: made here, sent to the provider, and never lost on the way.
+async function marking(t: TestContext, o: Parameters<typeof startSync>[2] = {}) {
+  const box = await mailbox(t, o);
+  const { db, server } = box;
+  const mark = (action: 'read' | 'unread' | 'star', folder: string, uid: number) => act(db, [(db.prepare('SELECT id FROM messages WHERE folder = ? AND uid = ?').get(folder, uid) as { id: number }).id], action);
+  const here = (folder: string, uid: number) => ({ ...(db.prepare('SELECT seen, flagged FROM messages WHERE folder = ? AND uid = ?').get(folder, uid) as { seen: number; flagged: number }) });
+  const there = (folder: string, uid: number) => [...(server.marks.get(`${folder}/${uid}`) ?? [])].sort().join(' ');
+  const waiting = () => (db.prepare('SELECT count(*) AS n FROM pending').get() as { n: number }).n;
+  return { ...box, mark, here, there, waiting };
+}
+
+test('marks: read, star and unread reach the provider', async (t) => {
+  const { mark, here, there, waiting, round } = await marking(t);
+  await mark('read', 'INBOX', 1);
+  await mark('star', 'INBOX', 1);
+  await round();
+  assert.equal(there('INBOX', 1), '\\Flagged \\Seen');
+  await mark('unread', 'INBOX', 1);
+  await round();
+  assert.equal(there('INBOX', 1), '\\Flagged');
+  assert.deepEqual(here('INBOX', 1), { seen: 0, flagged: 1 });
+  assert.equal(waiting(), 0);
+});
+
+for (const [what, command] of [['refuses the mark', 'UID STORE'], ["won't open the folder", 'SELECT']] as const)
+  test(`marks: a provider that ${what} gets it again next time`, async (t) => {
+    const { server, mark, here, there, waiting, round } = await marking(t);
+    await mark('read', 'Later', 2);
+    let said = 0;
+    server.instead = (cmd, open, tag, say) => cmd === command && open === 'Later' && !said++ && (say(`${tag} NO [UNAVAILABLE] Try again later`), true);
+    await round();
+    assert.equal(said > 0, true);
+    assert.deepEqual([here('Later', 2).seen, there('Later', 2), waiting()], [1, '', 1], 'still read here, and still to be sent');
+    await round();
+    assert.deepEqual([here('Later', 2).seen, there('Later', 2), waiting()], [1, '\\Seen', 0]);
+  });
+
+for (const [what, command] of [['while a mark is sent', 'UID STORE'], ['while its folder is opened', 'SELECT']] as const)
+  test(`marks: a connection that drops ${what} loses nothing`, async (t) => {
+    const { server, syncer, mark, here, there, waiting, until } = await marking(t, { steadyMs: 0 });
+    await mark('read', 'Later', 2);
+    let dropped = 0;
+    server.instead = (cmd, open) => cmd === command && open === 'Later' && !dropped++ && (server.drop(), true);
+    syncer.wake();
+    await until('the mark to arrive', () => dropped > 0 && there('Later', 2) === '\\Seen' && waiting() === 0);
+    assert.equal(here('Later', 2).seen, 1);
+  });
+
+test("marks: one kind that's refused doesn't hold up the others, and isn't tried for ever", async (t) => {
+  const { server, mark, there, waiting, round, log } = await marking(t, { giveUpMs: 0 });
+  await mark('star', 'INBOX', 1);
+  await mark('read', 'INBOX', 2);
+  await mark('read', 'Later', 1);
+  let asked = 0;
+  server.instead = (cmd, open, tag, say) => cmd === 'UID STORE' && open === 'INBOX' && !there('INBOX', 2) && !asked++ && (say(`${tag} NO not here`), true);
+  await round();
+  assert.deepEqual([there('INBOX', 1), there('INBOX', 2), there('Later', 1), waiting()], ['', '\\Seen', '\\Seen', 1]);
+  server.instead = (cmd, _open, tag, say) => cmd === 'UID STORE' && (say(`${tag} NO not here`), true);
+  for (let i = 0; i < 8; i++) await round();
+  assert.equal(waiting(), 1, 'nine tries');
+  await round();
+  assert.equal(waiting(), 0, 'ten');
+  assert.ok(log.some((l) => /gave up/.test(l)), log.join(' | '));
+});
+
+test("marks: ten refusals within a day aren't enough to give up", async (t) => {
+  const { server, mark, there, waiting, round } = await marking(t);
+  await mark('star', 'INBOX', 1);
+  server.instead = (cmd, _open, tag, say) => cmd === 'UID STORE' && (say(`${tag} NO not now`), true);
+  for (let i = 0; i < 12; i++) await round();
+  assert.equal(waiting(), 1);
+  server.instead = () => false;
+  await round();
+  assert.deepEqual([there('INBOX', 1), waiting()], ['\\Flagged', 0]);
 });

@@ -90,6 +90,9 @@ const MISSING_ROUNDS = 3;
 const MISSING_MS = 10 * 60_000;
 /** A message that a doubtful answer didn't have goes when another one, at least this much later, doesn't have it either. */
 const DOUBT_MS = 3 * 60_000;
+/** A read or star mark the provider keeps refusing is given up after this many tries, and not within a day. */
+const MARK_TRIES = 10;
+const MARK_GIVE_UP_MS = 24 * 3600_000;
 const ORDER = ['\\Inbox', '\\Sent', null, '\\Archive', '\\Drafts', '\\Junk', '\\Trash'];
 
 /** Per-account choices, kept in state.db (`settings` key `account:<id>`), changed in the app. */
@@ -124,7 +127,7 @@ export interface SyncerOptions {
   /** For tests: connect somewhere other than port 993 with TLS. */
   connect?: { port?: number; secure?: boolean; tlsRejectUnauthorized?: boolean; disableAutoIdle?: boolean };
   /** For tests: shorter waits. */
-  timing?: { steadyMs?: number; missingMs?: number; doubtMs?: number };
+  timing?: { steadyMs?: number; missingMs?: number; doubtMs?: number; giveUpMs?: number };
 }
 
 export class Syncer {
@@ -384,6 +387,7 @@ export class Syncer {
         this.db.prepare('DELETE FROM meta WHERE key = ?').run(key);
         this.removeWhere('folder = ?', [g.path]);
         this.db.prepare('DELETE FROM folders WHERE path = ?').run(g.path);
+        this.db.prepare('DELETE FROM pending WHERE folder = ?').run(g.path);
       }
     });
     return list.sort((a, b) => ORDER.indexOf(special(a)) - ORDER.indexOf(special(b)) || a.path.localeCompare(b.path));
@@ -627,9 +631,22 @@ export class Syncer {
   /**
    * Sends queued read/star marks, up to 100 messages per IMAP command. Each batch is read from the
    * database just before it's sent, so a mark removed from the queue meanwhile never goes out.
+   * A mark leaves the queue once the provider has taken it. One that's refused waits for the next round.
    */
   private async pushPending(client: ImapFlow): Promise<void> {
-    type Row = { id: number; folder: string; uidvalidity: number; uid: number; flag: string; value: number; tries: number };
+    type Row = { id: number; tries: number; created_at: number; uid: number };
+    // Folders from an import exist only here.
+    this.db.prepare("DELETE FROM pending WHERE folder LIKE 'import:%'").run();
+    const refused = (rows: Row[], what: string, why: string) => {
+      const late = Date.now() - (this.opts.timing?.giveUpMs ?? MARK_GIVE_UP_MS);
+      const over = rows.filter((r) => r.tries + 1 >= MARK_TRIES && r.created_at <= late);
+      if (rows.some((r) => !r.tries)) this.log(`couldn't set ${what}: ${why}; trying again later`);
+      if (over.length) this.log(`gave up setting ${what} (${over.length} messages): ${why}`);
+      tx(this.db, () => {
+        for (const r of rows) this.db.prepare('UPDATE pending SET tries = tries + 1 WHERE id = ?').run(r.id);
+        for (const r of over) this.db.prepare('DELETE FROM pending WHERE id = ?').run(r.id);
+      });
+    };
     const folders = this.db
       .prepare('SELECT DISTINCT p.folder, f.imap_path FROM pending p JOIN folders f ON f.path = p.folder WHERE f.account = ?')
       .all(this.id) as { folder: string; imap_path: string }[];
@@ -637,32 +654,29 @@ export class Syncer {
       let lock;
       try {
         lock = await client.getMailboxLock(imap_path);
-      } catch {
-        this.db.prepare('DELETE FROM pending WHERE folder = ?').run(folder);
+      } catch (e) {
+        if (!client.usable) throw e; // the connection dropped: the next one sends them
+        refused(this.db.prepare('SELECT * FROM pending WHERE folder = ?').all(folder) as Row[], `marks in ${folder}`, (e as Error).message);
         continue;
       }
       try {
-        const uv = client.mailbox ? Number(client.mailbox.uidValidity) : -1;
-        this.db.prepare('DELETE FROM pending WHERE folder = ? AND uidvalidity != ?').run(folder, uv);
-        for (;;) {
-          const first = this.db.prepare('SELECT flag, value FROM pending WHERE folder = ? ORDER BY id LIMIT 1').get(folder) as
-            | { flag: string; value: number }
-            | undefined;
-          if (!first) break;
-          const batch = this.db
-            .prepare('SELECT * FROM pending WHERE folder = ? AND flag = ? AND value = ? ORDER BY id LIMIT 100')
-            .all(folder, first.flag, first.value) as Row[];
-          const uids = batch.map((r) => r.uid).join(',');
-          const done = this.db.prepare(`DELETE FROM pending WHERE id IN (${batch.map((r) => r.id).join(',')})`);
-          try {
-            if (first.value) await client.messageFlagsAdd(uids, [first.flag], { uid: true });
-            else await client.messageFlagsRemove(uids, [first.flag], { uid: true });
-            done.run();
-          } catch (e) {
-            this.log(`couldn't set ${first.flag} on ${batch.length} messages in ${folder}: ${(e as Error).message}`);
-            if (batch[0].tries >= 10) done.run();
-            else this.db.prepare(`UPDATE pending SET tries = tries + 1 WHERE id IN (${batch.map((r) => r.id).join(',')})`).run();
-            break;
+        if (!client.mailbox) throw new Error('the connection dropped before the marks were sent');
+        this.db.prepare('DELETE FROM pending WHERE folder = ? AND uidvalidity != ?').run(folder, Number(client.mailbox.uidValidity));
+        // One kind of mark at a time (read, unread, starred...), so one that's refused doesn't hold up the others.
+        const kinds = this.db.prepare('SELECT DISTINCT flag, value FROM pending WHERE folder = ?').all(folder) as { flag: string; value: number }[];
+        for (const { flag, value } of kinds) {
+          for (;;) {
+            const batch = this.db.prepare('SELECT * FROM pending WHERE folder = ? AND flag = ? AND value = ? ORDER BY id LIMIT 100').all(folder, flag, value) as Row[];
+            if (!batch.length) break;
+            const uids = batch.map((r) => r.uid).join(',');
+            // imapflow answers false, without an error, when the provider refuses or the connection drops.
+            const ok = value ? await client.messageFlagsAdd(uids, [flag], { uid: true }) : await client.messageFlagsRemove(uids, [flag], { uid: true });
+            if (!ok) {
+              if (!client.usable) throw new Error('the connection dropped while sending marks');
+              refused(batch, `${value ? '' : 'no '}${flag} in ${folder}`, 'the provider refused');
+              break;
+            }
+            this.db.prepare(`DELETE FROM pending WHERE id IN (${batch.map((r) => r.id).join(',')})`).run();
           }
         }
       } finally {
